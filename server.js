@@ -47,7 +47,8 @@ function parseUsers(spec) {
   return users;
 }
 const USERS = parseUsers(process.env.APP_USERS || (ON_VERCEL ? '' : LOCAL_USERS));
-const PAYERS = [...Object.values(USERS).map((u) => u.name), 'Joint'];
+const USER_KEYS = Object.keys(USERS);
+const ownerName = (u) => (USERS[u] ? USERS[u].name : u || 'Unknown');
 
 // ---- Session secret -----------------------------------------------------------
 const SECRET_FILE = path.join(__dirname, '.session-secret');
@@ -78,6 +79,7 @@ const SCHEMA = {
     { key: 'amount', header: 'Amount', type: 'number', money: true, width: 14 },
     { key: 'addedBy', header: 'Added By', width: 12 },
     { key: 'createdAt', header: 'Created At', width: 22 },
+    { key: 'owner', header: 'Owner', width: 10 },
   ],
   Debts: [
     { key: 'id', header: 'ID', width: 11 },
@@ -89,6 +91,7 @@ const SCHEMA = {
     { key: 'endMonth', header: 'End Month', type: 'month', width: 12 },
     { key: 'notes', header: 'Notes', width: 28 },
     { key: 'createdAt', header: 'Created At', width: 22 },
+    { key: 'owner', header: 'Owner', width: 10 },
   ],
   Payments: [
     { key: 'id', header: 'ID', width: 11 },
@@ -108,9 +111,20 @@ const SCHEMA = {
     { key: 'amount', header: 'Amount', type: 'number', money: true, width: 14 },
     { key: 'spentBy', header: 'Spent By', width: 12 },
     { key: 'createdAt', header: 'Created At', width: 22 },
+    { key: 'owner', header: 'Owner', width: 10 },
+  ],
+  Savings: [
+    { key: 'id', header: 'ID', width: 11 },
+    { key: 'date', header: 'Date', type: 'date', width: 12 },
+    { key: 'kind', header: 'In/Out', width: 8 },
+    { key: 'amount', header: 'Amount', type: 'number', money: true, width: 14 },
+    { key: 'note', header: 'Note', width: 28 },
+    { key: 'owner', header: 'By', width: 10 },
+    { key: 'createdAt', header: 'Created At', width: 22 },
   ],
 };
-const emptyDb = () => ({ Income: [], Debts: [], Payments: [], Expenses: [] });
+const OPTIONAL_SHEETS = ['Expenses', 'Savings'];
+const emptyDb = () => ({ Income: [], Debts: [], Payments: [], Expenses: [], Savings: [] });
 
 class UserError extends Error {}
 
@@ -141,7 +155,27 @@ function normalizeDb(raw) {
       if (rec.id) db[name].push(rec);
     }
   }
+  fillOwners(db);
   return db;
+}
+
+/** Older records have no owner: match the display name they were saved with, else the first user. */
+function fillOwners(db) {
+  const byName = {};
+  for (const u of USER_KEYS) byName[USERS[u].name.toLowerCase()] = u;
+  const pick = (rec, nameField) => {
+    const o = String(rec.owner || '').toLowerCase();
+    if (USERS[o]) return (rec.owner = o);
+    const fromName = byName[String(rec[nameField] || '').toLowerCase()];
+    rec.owner = fromName || (rec.owner ? o : USER_KEYS[0] || '');
+  };
+  db.Income.forEach((r) => pick(r, 'addedBy'));
+  db.Expenses.forEach((r) => pick(r, 'spentBy'));
+  db.Debts.forEach((r) => pick(r, '-'));
+  db.Savings.forEach((r) => {
+    pick(r, '-');
+    if (r.kind !== 'out') r.kind = 'in';
+  });
 }
 
 function workbookToDb(wb, { strict = false } = {}) {
@@ -149,7 +183,7 @@ function workbookToDb(wb, { strict = false } = {}) {
   for (const [name, cols] of Object.entries(SCHEMA)) {
     const ws = wb.getWorksheet(name);
     if (!ws) {
-      if (strict && name !== 'Expenses') throw new UserError(`That file has no "${name}" sheet. Upload a file downloaded from this app.`);
+      if (strict && !OPTIONAL_SHEETS.includes(name)) throw new UserError(`That file has no "${name}" sheet. Upload a file downloaded from this app.`);
       continue;
     }
     ws.eachRow((row, i) => {
@@ -168,7 +202,8 @@ function dbToWorkbook(db) {
   const income = [...db.Income].sort((a, b) => a.date.localeCompare(b.date));
   const payments = [...db.Payments].sort((a, b) => a.month.localeCompare(b.month) || a.paidDate.localeCompare(b.paidDate));
   const expenses = [...db.Expenses].sort((a, b) => a.date.localeCompare(b.date));
-  const rows = { Income: income, Debts: db.Debts, Payments: payments, Expenses: expenses };
+  const savings = [...db.Savings].sort((a, b) => a.date.localeCompare(b.date));
+  const rows = { Income: income, Debts: db.Debts, Payments: payments, Expenses: expenses, Savings: savings };
   for (const [name, cols] of Object.entries(SCHEMA)) {
     const ws = wb.addWorksheet(name, { views: [{ state: 'frozen', ySplit: 1 }] });
     ws.columns = cols.map((c) => ({
@@ -384,11 +419,42 @@ function monthSummary(db, m) {
   const unpaid = sum(debts, (x) => x.unpaid);
   const expenses = db.Expenses.filter((e) => e.date.slice(0, 7) === m).sort((a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt));
   const spent = sum(expenses);
+  const sav = db.Savings.filter((r) => r.date.slice(0, 7) === m);
+  const savedIn = sum(sav.filter((r) => r.kind === 'in'));
+  const savedOut = sum(sav.filter((r) => r.kind === 'out'));
+  const saved = savedIn - savedOut;
   // Money on hand: bills are deducted only once they are marked paid.
-  const cashOnHand = totalIncome - paid - spent;
+  // Money put into savings leaves your hands; money taken out comes back.
+  const cashOnHand = totalIncome - paid - spent - saved;
   const leftAfterDebts = cashOnHand - unpaid;
   const overdueCount = debts.filter((x) => x.status === 'overdue').length;
-  return { income, debts, expenses, totalIncome, debtsDue, paid, unpaid, spent, cashOnHand, leftAfterDebts, overdueCount };
+  return { income, debts, expenses, totalIncome, debtsDue, paid, unpaid, spent, savedIn, savedOut, saved, cashOnHand, leftAfterDebts, overdueCount };
+}
+
+/** Only one person's records (bills, their payments, income, spending, savings moves). */
+function personDb(db, u) {
+  const debts = db.Debts.filter((d) => d.owner === u);
+  const ids = new Set(debts.map((d) => d.id));
+  return {
+    Income: db.Income.filter((r) => r.owner === u),
+    Debts: debts,
+    Payments: db.Payments.filter((p) => ids.has(p.debtId)),
+    Expenses: db.Expenses.filter((r) => r.owner === u),
+    Savings: db.Savings.filter((r) => r.owner === u),
+  };
+}
+
+/** Joint savings balance up to the end of month m (or all time), with each person's net share. */
+function savingsBalance(db, m) {
+  const rows = m ? db.Savings.filter((r) => r.date.slice(0, 7) <= m) : db.Savings;
+  const byPerson = {};
+  let balance = 0;
+  for (const r of rows) {
+    const v = r.kind === 'out' ? -r.amount : r.amount;
+    balance += v;
+    byPerson[r.owner] = (byPerson[r.owner] || 0) + v;
+  }
+  return { balance, byPerson };
 }
 
 /** Unpaid debts from months before the current one (last 24 months). */
@@ -512,7 +578,7 @@ function incomeType(t) {
 const DEBT_CATS = [
   { re: /rent|house|home|condo|apartment|amorti[sz]ation|pag-?ibig|mortgage/i, icon: 'home', color: SERIES[0] },
   { re: /card|credit/i, icon: 'card', color: SERIES[6] },
-  { re: /\bcar\b|auto|vehicle|motor/i, icon: 'car', color: SERIES[1] },
+  { re: /\bcar\b|auto|vehicle|motor|tricab|tricycle|trike|mcbeat|scooter|bike/i, icon: 'car', color: SERIES[1] },
   { re: /electric|meralco|power|kuryente/i, icon: 'zap', color: SERIES[3] },
   { re: /water|maynilad|tubig/i, icon: 'droplet', color: SERIES[2] },
   { re: /internet|wi-?fi|pldt|globe|converge|sky|dito/i, icon: 'wifi', color: SERIES[4] },
@@ -576,6 +642,8 @@ const ICONS = {
   arrowUp: '<path d="M12 19V5M5 12l7-7 7 7"/>',
   arrowDown: '<path d="M12 5v14M19 12l-7 7-7-7"/>',
   repeat: '<path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/>',
+  lock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+  piggy: '<path d="M19 5c-1.5 0-2.8 1.4-3 2-3.5-1.5-11-.3-11 5 0 1.8 0 3 2 4.5V20h4v-2h3v2h4v-4c1-.5 1.7-1 2-2h2v-4h-2c0-1-.5-1.5-1-2V5z"/><path d="M2 9v1c0 1.1.9 2 2 2h1"/><circle cx="16" cy="11" r=".6" fill="currentColor"/>',
   flag: '<path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" y1="22" x2="4" y2="15"/>',
 };
 const ico = (name, size = 20) =>
@@ -705,7 +773,7 @@ button{font:inherit}
   .side .me .nm{font-weight:600;font-size:13.5px;flex:1}
   .side .me button{background:none;border:0;color:var(--ink3);cursor:pointer;padding:6px;border-radius:8px}
   .side .me button:hover{background:#f5f7fa;color:var(--crit)}
-  .hdr{background:transparent;color:var(--ink);padding:26px 32px 4px;display:flex;align-items:center;justify-content:space-between;gap:16px}
+  .hdr{background:transparent;color:var(--ink);padding:26px 32px 4px;width:100%;max-width:1320px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;gap:16px}
   .hdr-row{flex:1}
   .hdr h1{font-size:24px}
   .hdr .sub{opacity:1;color:var(--ink3)}
@@ -714,7 +782,7 @@ button{font:inherit}
   .msw a{color:var(--ink2);border-radius:9px}
   .msw a:hover{background:#f3f5f9}
   .msw-label{background:transparent;color:var(--ink);font-size:14px;min-width:170px;justify-content:center}
-  .content{margin:0;border-radius:0;padding:18px 32px 40px;max-width:1320px}
+  .content{margin:0 auto;border-radius:0;padding:18px 32px 40px;max-width:1320px;width:100%}
   .bnav{display:none}
   .hdr .dl{display:flex}
 }
@@ -830,6 +898,28 @@ button{font:inherit}
 .meter{height:7px;background:var(--brand-l);border-radius:9px;overflow:hidden}
 .meter i{display:block;height:100%;background:var(--brand);border-radius:9px}
 .meter.done i{background:var(--good)}
+.who-chip{display:inline-flex;align-items:center;gap:3px;font-size:11px;font-weight:600;padding:1px 7px;border-radius:99px;background:#f1eefc;color:#5a3fd0;margin-right:6px;vertical-align:1px;white-space:nowrap}
+.who-chip.me{background:var(--brand-xl);color:var(--brand-d)}
+.locked{flex:1;display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--ink3)}
+.xgap{width:34px;flex:none}
+.people{display:flex;flex-wrap:wrap;gap:6px 14px;margin-top:8px;font-size:13px;opacity:.92}
+.people span{display:inline-flex;align-items:center;gap:5px}
+.people b{font-variant-numeric:tabular-nums}
+.row3.row4{grid-template-columns:repeat(4,minmax(0,1fr));max-width:700px}
+.savbal{display:flex;flex-direction:column;gap:2px;margin-bottom:12px}
+.savbal .lblx{font-size:12.5px;color:var(--ink3)}
+.savrow{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:13px;color:var(--ink2)}
+.savrow span{display:inline-flex;align-items:center;gap:5px}.savrow b{color:var(--ink);font-variant-numeric:tabular-nums}
+.savbal b{font-size:28px;font-variant-numeric:tabular-nums;color:var(--ink)}
+.terms{display:grid;gap:0 28px;grid-template-columns:repeat(auto-fill,minmax(min(100%,340px),1fr))}
+.terms .goal{border-top:0!important;padding-top:12px!important;border-bottom:1px solid var(--line2)}
+.savhero{background:linear-gradient(135deg,#008a6a,#00b894)}
+.savhero .row3{max-width:none;margin-top:14px}
+.savhero .row3 div{background:rgba(255,255,255,.14);border-radius:12px;padding:10px 12px;min-width:0}
+.savhero{align-self:start}.savhero .after span{display:inline-flex;align-items:center;gap:5px}
+.fhead.save{background:linear-gradient(135deg,#008a6a,#00b894)}
+.saveform .pill input:checked+span{background:#e3f8f1;border-color:#00b894;color:#006b52}
+@media(max-width:700px){.row3.row4{grid-template-columns:repeat(2,minmax(0,1fr))}.hero .hacts a{flex:1 1 40%}}
 .goal{padding:12px 0;border-top:1px solid var(--line2)}
 .goal:first-child{border-top:0;padding-top:0}
 .goal .top{display:flex;align-items:center;gap:10px;margin-bottom:9px}
@@ -875,13 +965,11 @@ button{font:inherit}
 .pays li span{flex:1}
 .dfoot{display:flex;gap:8px;align-items:center}
 .dfoot .btn{flex:1}
-.cards3{display:grid;gap:14px;grid-template-columns:1fr}
-@media(min-width:700px){.cards3{grid-template-columns:repeat(2,1fr)}}
-@media(min-width:1280px){.cards3{grid-template-columns:repeat(3,1fr)}}
+.cards3{display:grid;gap:14px;grid-template-columns:repeat(auto-fill,minmax(min(100%,330px),1fr))}
 .sech{display:flex;align-items:center;justify-content:space-between;margin:22px 2px 12px;gap:10px}
 .sech:first-child{margin-top:0}
 .sech h2{font-size:16px}
-.chips{display:flex;gap:8px;overflow-x:auto;padding-bottom:2px;margin-bottom:12px;scrollbar-width:none}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
 .chip{display:inline-flex;align-items:center;gap:6px;padding:7px 12px;border-radius:999px;background:#fff;border:1px solid var(--line);font-size:12.5px;font-weight:600;color:var(--ink2);white-space:nowrap}
 .chip b{font-variant-numeric:tabular-nums;color:var(--ink)}
 
@@ -956,6 +1044,8 @@ form:has(input[name=duration][value=fixed]:checked) .term-fixed{display:block}
 .acct .btn{width:100%}
 .side .me .mea{display:flex;align-items:center;gap:10px;flex:1;min-width:0;color:inherit;border-radius:10px}
 .side .me .mea:hover .nm{color:var(--brand)}
+.nw{white-space:nowrap}
+.nw .i{display:inline-block;vertical-align:-1px}
 .billtotal{display:flex;justify-content:space-between;border-top:1px solid var(--line);margin-top:6px;padding-top:12px;font-size:13.5px;color:var(--ink2)}
 .billtotal b{color:var(--ink);font-variant-numeric:tabular-nums}
 .qamt{display:flex;align-items:center;gap:6px;font-size:30px;font-weight:800;border-bottom:2px solid var(--line);padding:2px 0 8px;margin-bottom:14px}
@@ -1028,7 +1118,10 @@ const NAV = [
   { key: 'debts', path: '/debts', icon: 'card', label: 'Bills' },
   { key: 'spending', path: '/spending', icon: 'cart', label: 'Spending' },
   { key: 'income', path: '/income', icon: 'trend', label: 'Income' },
+  { key: 'savings', path: '/savings', icon: 'piggy', label: 'Savings' },
 ];
+// Phone bottom bar: 2 links, the + button, 2 links (Income is reached from Home).
+const BNAV = ['overview', 'debts', 'spending', 'savings'].map((k) => NAV.find((n) => n.key === k));
 
 function toast(q) {
   if (q.err) return `<div class="toast err" role="alert">${ico('alert', 18)}${esc(q.err)}</div>`;
@@ -1059,9 +1152,7 @@ function payDialog(user) {
   <div class="frow">${ico('calendar')}<div class="fx"><span class="fl">Date paid</span>
     <div class="dchips"><button type="button" class="dchip" data-setdate="${today}">Today</button><button type="button" class="dchip" data-chip="due" data-setdate="">On due date</button></div>
     <input type="date" name="paidDate" required></div></div>
-  <div class="frow" style="border:0">${ico('user')}<div class="fx"><span class="fl">Paid by</span><div class="pills">${PAYERS.map(
-    (p) => `<label class="pill"><input type="radio" name="paidBy" value="${esc(p)}"${p === me ? ' checked' : ''}><span>${esc(p)}</span></label>`
-  ).join('')}</div></div></div>
+  <div class="frow" style="border:0">${ico('user')}<div class="fx"><span class="fl">Paid by</span><b>${esc(me)}</b></div></div>
   <div class="dbtns"><button type="button" class="btn light" onclick="this.closest('dialog').close()">Cancel</button><button class="btn">${ico('check', 18)}Save payment</button></div>
 </div></form></dialog>
 <script>document.querySelector('#payDlg [name=ret]').value=location.pathname;</script>`;
@@ -1081,7 +1172,7 @@ function shell({ user, page, m, title, body, q = {}, focus = false, noMonth = fa
 <button type="button" class="msw-label">${ico('calendar', 16)}<span>${esc(monthLabel(m))}</span>
 <input type="month" value="${m}" min="${START_MONTH}" tabindex="-1" aria-label="Pick month" onchange="if(this.value)location='${cur.path}?m='+this.value"></button>
 <a href="${cur.path}?m=${addMonths(m, 1)}" aria-label="Next month">${ico('chevR')}</a></div>`;
-  const addHref = `/add?type=${page === 'debts' ? 'debt' : page === 'income' ? 'income' : 'spending'}&m=${m}&ret=${cur.path}`;
+  const addHref = `/add?type=${{ debts: 'debt', income: 'income', savings: 'saving' }[page] || 'spending'}&m=${m}&ret=${cur.path}`;
 
   return doc(
     `${title} · Our Budget`,
@@ -1108,9 +1199,9 @@ function shell({ user, page, m, title, body, q = {}, focus = false, noMonth = fa
 </div>
 </div>
 <nav class="bnav">
-  ${NAV.slice(0, 2).map((n) => `<a href="${n.path}?m=${m}" class="${n.key === page ? 'on' : ''}">${ico(n.icon, 22)}${n.label}</a>`).join('')}
+  ${BNAV.slice(0, 2).map((n) => `<a href="${n.path}?m=${m}" class="${n.key === page ? 'on' : ''}">${ico(n.icon, 22)}${n.label}</a>`).join('')}
   <a class="fab" href="${addHref}" aria-label="Add">${ico('plus', 26)}</a>
-  ${NAV.slice(2).map((n) => `<a href="${n.path}?m=${m}" class="${n.key === page ? 'on' : ''}">${ico(n.icon, 22)}${n.label}</a>`).join('')}
+  ${BNAV.slice(2).map((n) => `<a href="${n.path}?m=${m}" class="${n.key === page ? 'on' : ''}">${ico(n.icon, 22)}${n.label}</a>`).join('')}
 </nav>
 ${page === 'overview' || page === 'debts' ? payDialog(user) : ''}`,
     focus ? 'focus' : ''
@@ -1198,29 +1289,37 @@ function spendByCat(expenses) {
   });
 }
 
-function billRow(x, m) {
+function ownerChip(owner, user) {
+  return `<span class="who-chip${owner === user ? ' me' : ''}">${ico('user', 11)}${esc(owner === user ? 'You' : ownerName(owner))}</span>`;
+}
+const lockedNote = (owner) => `<span class="locked">${ico('lock', 13)}Only ${esc(ownerName(owner))} can change this</span>`;
+
+function billRow(x, m, user) {
   const cat = debtCat(x.debt.name);
   const term = termText(x.debt, m);
   const paid = x.status === 'paid';
+  const mine = x.debt.owner === user;
   return `<div class="li">${avatar(cat.icon, cat.color)}<div class="bd"><div class="t">${esc(x.debt.name)}</div>
-<div class="s">${statusBadge(x.status)}<span>${paid ? '' : `${esc(whenText(x))} · `}${dateLabel(x.dueDate)}${term ? ` · ${term}` : ''}</span></div>${
+<div class="s">${statusBadge(x.status)}${ownerChip(x.debt.owner, user)}<span>${paid ? '' : `<span class="nw">${esc(whenText(x))}</span> · `}<span class="nw">${dateLabel(x.dueDate)}</span>${term ? ` · <span class="nw">${term}</span>` : ''}</span></div>${
     !paid && x.paidNow > EPS
       ? `<div class="part"><span>${fmt(x.paidNow)} of ${fmt(x.due)} paid</span><div class="meter"><i style="width:${((x.paidNow / x.due) * 100).toFixed(1)}%"></i></div></div>`
       : ''
   }</div>
 <div class="r"><span class="amt">${fmt(paid ? x.due : x.unpaid)}</span>${!paid && x.paidNow > EPS ? '<span class="small muted">left</span>' : ''}${
-    x.unpaid > EPS ? `<button class="btn sm" data-pay="${payData(x, m)}">Pay</button>` : ''
+    x.unpaid > EPS && mine ? `<button class="btn sm" data-pay="${payData(x, m)}">Pay</button>` : ''
   }</div></div>`;
 }
 
-function expenseRow(e, m, ret, withDelete = true) {
+function expenseRow(e, m, ret, withDelete, user) {
   const c = expenseCat(e.category);
   return `<div class="li">${avatar(c.icon, c.color)}<div class="bd"><div class="t">${esc(e.note || c.name)}</div>
-<div class="s">${esc(c.name)} · ${dateLabel(e.date)}${e.spentBy ? ` · ${esc(e.spentBy)}` : ''}</div></div>
+<div class="s">${esc(c.name)} · ${dateLabel(e.date)} · ${esc(ownerName(e.owner))}</div></div>
 <div class="r"><span class="amt">−${fmt(e.amount)}</span></div>${
-    withDelete
+    withDelete && e.owner === user
       ? `<form method="post" action="/expenses/${esc(e.id)}/delete" data-confirm="Delete “${esc(e.note || c.name)}” (${fmt(e.amount)})?">
 <input type="hidden" name="m" value="${m}"><input type="hidden" name="ret" value="${ret}"><button class="xbtn" aria-label="Delete">${ico('trash', 17)}</button></form>`
+      : withDelete
+      ? '<span class="xgap"></span>'
       : ''
   }</div>`;
 }
@@ -1236,16 +1335,21 @@ function catLegend(parts, total) {
 function pageOverview(db, m, user, q) {
   const s = monthSummary(db, m);
   const toPay = s.debts.filter((x) => x.unpaid > EPS);
+  const people = Object.keys(USERS).map((u) => ({ u, s: monthSummary(personDb(db, u), m) }));
+  const sav = savingsBalance(db, m);
 
   const hero = `<div class="hero c12">
   <div class="hero-top">
     <div><div class="lbl">${ico('wallet', 15)}Money on hand · ${esc(monthLabel(m))}</div>
       <div class="big">${fmt(s.cashOnHand)}</div>
-      <div class="hint">Income minus the bills you've paid and what you've spent.</div></div>
-    <div class="row3">
+      <div class="people">${people
+        .map((p) => `<span>${ico('user', 13)}${esc(p.u === user ? 'You' : ownerName(p.u))} <b>${fmt(p.s.cashOnHand)}</b></span>`)
+        .join('')}</div></div>
+    <div class="row3 row4">
       <a href="/income?m=${m}"><span>${ico('trend', 13)}Income</span><b>${fmtS(s.totalIncome)}</b></a>
       <a href="/debts?m=${m}"><span>${ico('card', 13)}Bills paid</span><b>${fmtS(s.paid)}</b></a>
       <a href="/spending?m=${m}"><span>${ico('cart', 13)}Spent</span><b>${fmtS(s.spent)}</b></a>
+      <a href="/savings?m=${m}"><span>${ico('piggy', 13)}To savings</span><b>${fmtS(s.saved)}</b></a>
     </div>
   </div>
   <div class="after">${
@@ -1255,13 +1359,13 @@ function pageOverview(db, m, user, q) {
       ? `${ico('checkCircle', 15)}<span>All ${s.debts.length} bills for ${esc(monthLabel(m))} are paid</span>`
       : `${ico('calendar', 15)}<span>No bills set up for ${esc(monthLabel(m))} yet</span>`
   }</div>
-  <div class="hacts"><a href="/add?type=income&m=${m}&ret=/">${ico('plus', 16)}Income</a><a href="/add?type=spending&m=${m}&ret=/">${ico('plus', 16)}Spending</a><a href="/add?type=debt&m=${m}&ret=/">${ico('plus', 16)}Bill</a></div>
+  <div class="hacts"><a href="/add?type=income&m=${m}&ret=/">${ico('plus', 16)}Income</a><a href="/add?type=spending&m=${m}&ret=/">${ico('plus', 16)}Spending</a><a href="/add?type=debt&m=${m}&ret=/">${ico('plus', 16)}Bill</a><a href="/add?type=saving&m=${m}&ret=/">${ico('plus', 16)}Savings</a></div>
 </div>`;
 
   const billsCard = `<div class="panel c7"><div class="panel-h"><h2>Bills for ${esc(monthLabel(m))}</h2><a class="more" href="/debts?m=${m}">Manage${ico('chevR', 15)}</a></div>
 ${
   s.debts.length
-    ? `<div class="list">${s.debts.map((x) => billRow(x, m)).join('')}</div>
+    ? `<div class="list">${s.debts.map((x) => billRow(x, m, user)).join('')}</div>
 <div class="billtotal"><span>Total bills this month</span><b>${fmt(s.debtsDue)}</b></div>`
     : emptyState('card', 'No bills yet', `Add your monthly bills: rent, loans, utilities, subscriptions.`, `/add?type=debt&m=${m}&ret=/`, 'Add a bill')
 }</div>`;
@@ -1271,9 +1375,30 @@ ${
 ${
   s.spent > 0
     ? `<div class="split">${donut(byCat, compact(s.spent), 'spent')}${catLegend(byCat, s.spent)}</div>
-<div class="small muted" style="margin:16px 0 2px">Latest</div><div class="list">${s.expenses.slice(0, 4).map((e) => expenseRow(e, m, '/', false)).join('')}</div>`
+<div class="small muted" style="margin:16px 0 2px">Latest</div><div class="list">${s.expenses.slice(0, 4).map((e) => expenseRow(e, m, '/', false, user)).join('')}</div>`
     : emptyState('cart', 'No spending yet', 'Track small things like load, food and transport.', `/add?type=spending&m=${m}&ret=/`, 'Add spending')
 }</div>`;
+
+  const incomeCard = `<div class="panel c7"><div class="panel-h"><h2>Income this month</h2><a class="more" href="/income?m=${m}">All income${ico('chevR', 15)}</a></div>
+${
+  s.income.length
+    ? `<div class="list">${s.income
+        .slice(0, 5)
+        .map((r) => {
+          const t = incomeType(r.type);
+          return `<div class="li">${avatar(t.icon, t.color)}<div class="bd"><div class="t">${esc(r.source)}</div><div class="s">${ownerChip(r.owner, user)}${esc(t.name)} · ${dateLabel(r.date)}</div></div><div class="r"><span class="amt inc">+${fmt(r.amount)}</span></div></div>`;
+        })
+        .join('')}</div><div class="billtotal"><span>Total income</span><b>${fmt(s.totalIncome)}</b></div>`
+    : emptyState('trend', 'No income yet', 'Add your salary when you receive it. Nothing is deducted until you pay a bill.', `/add?type=income&m=${m}&ret=/`, 'Add income')
+}</div>`;
+
+  const savCard = `<div class="panel c5"><div class="panel-h"><h2>Joint savings</h2><a class="more" href="/savings?m=${m}">Details${ico('chevR', 15)}</a></div>
+<div class="savbal"><span class="lblx">Balance at end of ${esc(monthLabel(m))}</span><b>${fmt(sav.balance)}</b></div>
+<div class="savrow"><span>${ico('arrowUp', 13)}Added in ${esc(shortMonth(m))} <b>${fmt(s.savedIn)}</b></span><span>${ico('arrowDown', 13)}Taken out <b>${fmt(s.savedOut)}</b></span></div>
+<div class="legend col" style="margin-top:14px">${Object.keys(USERS)
+    .map((u) => `<span>${ico('user', 13)}${esc(u === user ? 'You' : ownerName(u))} put in<b>${fmt(sav.byPerson[u] || 0)}</b></span>`)
+    .join('')}</div>
+<a class="btn ghost" style="width:100%;margin-top:14px" href="/add?type=saving&m=${m}&ret=/">${ico('piggy', 17)}Add to savings</a></div>`;
 
   const terms = db.Debts.filter((d) => d.endMonth && isMonth(d.startMonth) && d.startMonth <= m && d.endMonth >= m)
     .map((d) => {
@@ -1283,31 +1408,18 @@ ${
     })
     .sort((a, b) => a.left - b.left);
   const termCard = terms.length
-    ? `<div class="panel c7"><div class="panel-h"><h2>When your bills end</h2>${ico('flag', 18)}</div>${terms
+    ? `<div class="panel c12"><div class="panel-h"><h2>When the bills end</h2>${ico('flag', 18)}</div><div class="terms">${terms
         .map((t) => {
           const cat = debtCat(t.d.name);
-          return `<div class="goal"><div class="top">${avatar(cat.icon, cat.color, 34)}<div class="bd"><div class="t">${esc(t.d.name)}</div>
+          return `<div class="goal"><div class="top">${avatar(cat.icon, cat.color, 34)}<div class="bd"><div class="t">${esc(t.d.name)} ${ownerChip(t.d.owner, user)}</div>
 <div class="s">Payment ${t.n} of ${t.total} · last payment ${esc(shortMonth(t.d.endMonth))}</div></div>
 <span class="pct">${t.left === 0 ? 'Last one!' : `${t.left} month${t.left === 1 ? '' : 's'} left`}</span></div>
 <div class="meter${t.left === 0 ? ' done' : ''}"><i style="width:${((t.n / t.total) * 100).toFixed(1)}%"></i></div></div>`;
         })
-        .join('')}</div>`
+        .join('')}</div></div>`
     : '';
 
-  const incomeCard = `<div class="panel c5"><div class="panel-h"><h2>Income this month</h2><a class="more" href="/income?m=${m}">All income${ico('chevR', 15)}</a></div>
-${
-  s.income.length
-    ? `<div class="list">${s.income
-        .slice(0, 5)
-        .map((r) => {
-          const t = incomeType(r.type);
-          return `<div class="li">${avatar(t.icon, t.color)}<div class="bd"><div class="t">${esc(r.source)}</div><div class="s">${esc(t.name)} · ${dateLabel(r.date)}</div></div><div class="r"><span class="amt inc">+${fmt(r.amount)}</span></div></div>`;
-        })
-        .join('')}</div><div class="billtotal"><span>Total income</span><b>${fmt(s.totalIncome)}</b></div>`
-    : emptyState('trend', 'No income yet', 'Add your salary when you receive it. Nothing is deducted until you pay a bill.', `/add?type=income&m=${m}&ret=/`, 'Add income')
-}</div>`;
-
-  const body = `${pastBanner(db)}<div class="grid">${hero}${billsCard}${spendCard}${termCard}${incomeCard}</div>`;
+  const body = `${pastBanner(db)}<div class="grid">${hero}${billsCard}${spendCard}${incomeCard}${savCard}${termCard}</div>`;
   return shell({ user, page: 'overview', m, title: 'Home', body, q });
 }
 
@@ -1327,10 +1439,13 @@ function pageIncome(db, m, user, q) {
             .map((r) => {
               const t = incomeType(r.type);
               return `<div class="li">${avatar(t.icon, t.color)}<div class="bd"><div class="t">${esc(r.source)}</div>
-<div class="s">${esc(r.type || 'Other')}${r.addedBy ? ` · added by ${esc(r.addedBy)}` : ''}</div></div>
-<div class="r"><span class="amt inc">+${fmt(r.amount)}</span></div>
-<form method="post" action="/income/${esc(r.id)}/delete" data-confirm="Delete income “${esc(r.source)}” (${fmt(r.amount)})?">
-<input type="hidden" name="m" value="${m}"><input type="hidden" name="ret" value="/income"><button class="xbtn" aria-label="Delete">${ico('trash', 17)}</button></form></div>`;
+<div class="s">${ownerChip(r.owner, user)}${esc(r.type || 'Other')}</div></div>
+<div class="r"><span class="amt inc">+${fmt(r.amount)}</span></div>${
+                r.owner === user
+                  ? `<form method="post" action="/income/${esc(r.id)}/delete" data-confirm="Delete income “${esc(r.source)}” (${fmt(r.amount)})?">
+<input type="hidden" name="m" value="${m}"><input type="hidden" name="ret" value="/income"><button class="xbtn" aria-label="Delete">${ico('trash', 17)}</button></form>`
+                  : '<span class="xgap"></span>'
+              }</div>`;
             })
             .join('')}</div>`
         )
@@ -1343,7 +1458,10 @@ function pageIncome(db, m, user, q) {
   <div class="panel c4"><div class="panel-h"><h2>Total income</h2><span class="small muted">${s.income.length} entr${s.income.length === 1 ? 'y' : 'ies'}</span></div>
     ${donut(byType, compact(s.totalIncome), shortMonth(m))}
     <div class="tile" style="box-shadow:none;padding:14px 0 0"><div class="foot" style="justify-content:center">${deltaTag(s.totalIncome, prevIncome, true, pm)}</div></div>
-    <div class="legend col" style="margin-top:14px">${byType
+    <div class="small muted" style="margin:16px 0 6px">By person</div><div class="legend col">${USER_KEYS.map(
+      (u) => `<span>${ico('user', 13)}${esc(u === user ? 'You' : ownerName(u))}<b>${fmt(sum(s.income.filter((r) => r.owner === u)))}</b></span>`
+    ).join('')}</div>
+    <div class="small muted" style="margin:16px 0 6px">By type</div><div class="legend col">${byType
       .filter((t) => t.value > 0)
       .map((t) => `<span><i style="background:${t.color}"></i>${esc(t.label)}<b>${fmt(t.value)}</b><em>${Math.round((t.value / s.totalIncome) * 100)}%</em></span>`)
       .join('') || '<span class="muted">No income yet</span>'}</div>
@@ -1353,17 +1471,13 @@ function pageIncome(db, m, user, q) {
   return shell({ user, page: 'income', m, title: 'Income', body, q });
 }
 
-function pageDebts(db, m, user, q) {
-  const s = monthSummary(db, m);
-  const curM = todayStr().slice(0, 7);
-  const cards = s.debts.length
-    ? `<div class="cards3">${s.debts
-        .map((x) => {
-          const d = x.debt;
-          const cat = debtCat(d.name);
-          const pct = x.due > 0 ? Math.min(1, x.paidNow / x.due) : 1;
-          return `<div class="dcard ${x.status}"><div class="head">${avatar(cat.icon, cat.color, 44)}<div class="bd"><div class="t">${esc(d.name)}</div>
-<div class="s">${esc(whenText(x))} · ${dateLabel(x.dueDate)}${termText(d, m) ? ` · ${termText(d, m)}` : ''}</div></div><div><div class="amt">${fmt(x.due)}</div><div style="text-align:right;margin-top:4px">${statusBadge(x.status)}</div></div></div>
+function debtCard(x, m, user) {
+  const d = x.debt;
+  const cat = debtCat(d.name);
+  const mine = d.owner === user;
+  const pct = x.due > 0 ? Math.min(1, x.paidNow / x.due) : 1;
+  return `<div class="dcard ${x.status}"><div class="head">${avatar(cat.icon, cat.color, 44)}<div class="bd"><div class="t">${esc(d.name)}</div>
+<div class="s"><span class="nw">${esc(whenText(x))}</span> · <span class="nw">${dateLabel(x.dueDate)}</span>${termText(d, m) ? ` · <span class="nw">${termText(d, m)}</span>` : ''}</div></div><div><div class="amt">${fmt(x.due)}</div><div style="text-align:right;margin-top:4px">${statusBadge(x.status)}</div></div></div>
 <div><div class="meter${x.status === 'paid' ? ' done' : ''}"><i style="width:${(pct * 100).toFixed(1)}%"></i></div>
 <div class="nums"><span>Paid <b>${fmt(x.paidNow)}</b></span><span>Left <b>${fmt(x.unpaid)}</b></span></div>
 ${x.balanceLeft != null ? `<div class="nums"><span>Loan balance</span><span><b>${fmt(x.balanceLeft)}</b> of ${fmt(d.totalBalance)}</span></div>` : ''}</div>
@@ -1371,23 +1485,46 @@ ${
   x.payments.length
     ? `<ul class="pays">${x.payments
         .map(
-          (pp) => `<li>${ico('checkCircle', 15)}<span>${fmt(pp.amount)} · ${dateLabel(pp.paidDate)} · ${esc(pp.paidBy)}</span>
-<form method="post" action="/payments/${esc(pp.id)}/delete" data-confirm="Undo the ${fmt(pp.amount)} payment on ${esc(d.name)}?"><input type="hidden" name="m" value="${m}"><input type="hidden" name="ret" value="/debts">
-<button class="btn sm light">${ico('undo', 14)}Undo</button></form></li>`
+          (pp) => `<li>${ico('checkCircle', 15)}<span>${fmt(pp.amount)} · ${dateLabel(pp.paidDate)}</span>${
+            mine
+              ? `<form method="post" action="/payments/${esc(pp.id)}/delete" data-confirm="Undo the ${fmt(pp.amount)} payment on ${esc(d.name)}?"><input type="hidden" name="m" value="${m}"><input type="hidden" name="ret" value="/debts">
+<button class="btn sm light">${ico('undo', 14)}Undo</button></form>`
+              : ''
+          }</li>`
         )
         .join('')}</ul>`
     : ''
 }
 <div class="dfoot">${
-            x.unpaid > EPS
-              ? `<button class="btn" data-pay="${payData(x, m)}">${ico('check', 17)}${x.paidNow > EPS ? 'Pay remaining' : 'Mark as paid'}</button>`
-              : `<span class="small" style="flex:1;color:var(--good-t);display:flex;gap:6px;align-items:center">${ico('checkCircle', 16)}Settled for ${esc(shortMonth(m))}</span>`
-          }<a class="xbtn e" href="/debts/${esc(d.id)}/edit?m=${m}" aria-label="Edit ${esc(d.name)}">${ico('edit', 17)}</a></div></div>`;
-        })
-        .join('')}</div>`
-    : `<div class="panel">${emptyState('card', 'No bills due this month', `Add loans, rent, utilities and other monthly bills.`, `/add?type=debt&m=${m}&ret=/debts`, 'Add a bill')}</div>`;
+    !mine
+      ? lockedNote(d.owner)
+      : x.unpaid > EPS
+      ? `<button class="btn" data-pay="${payData(x, m)}">${ico('check', 17)}${x.paidNow > EPS ? 'Pay remaining' : 'Mark as paid'}</button><a class="xbtn e" href="/debts/${esc(d.id)}/edit?m=${m}" aria-label="Edit ${esc(d.name)}">${ico('edit', 17)}</a>`
+      : `<span class="small" style="flex:1;color:var(--good-t);display:flex;gap:6px;align-items:center">${ico('checkCircle', 16)}Settled for ${esc(shortMonth(m))}</span><a class="xbtn e" href="/debts/${esc(d.id)}/edit?m=${m}" aria-label="Edit ${esc(d.name)}">${ico('edit', 17)}</a>`
+  }</div></div>`;
+}
 
-  const all = [...db.Debts].sort((a, b) => a.name.localeCompare(b.name));
+function pageDebts(db, m, user, q) {
+  const s = monthSummary(db, m);
+  const curM = todayStr().slice(0, 7);
+  const owners = [user, ...Object.keys(USERS).filter((u) => u !== user)];
+  const sections = owners
+    .map((u) => {
+      const list = s.debts.filter((x) => x.debt.owner === u);
+      const title = u === user ? 'Your bills' : `${ownerName(u)}'s bills`;
+      const head = `<div class="sech"><h2>${esc(title)}</h2><span class="small muted">${
+        list.length ? `${fmt(sum(list, (x) => x.due))} due · ${fmt(sum(list, (x) => x.unpaid))} left` : ''
+      }</span></div>`;
+      if (!list.length) {
+        return u === user
+          ? `${head}<div class="panel">${emptyState('card', `No bills of yours in ${monthLabel(m)}`, 'Add your loans, rent, utilities and other monthly bills.', `/add?type=debt&m=${m}&ret=/debts`, 'Add a bill')}</div>`
+          : `${head}<div class="panel"><div class="empty">${esc(ownerName(u))} has no bills in ${esc(monthLabel(m))}.</div></div>`;
+      }
+      return `${head}<div class="cards3">${list.map((x) => debtCard(x, m, user)).join('')}</div>`;
+    })
+    .join('');
+
+  const all = [...db.Debts].sort((a, b) => (a.owner === user ? 0 : 1) - (b.owner === user ? 0 : 1) || a.name.localeCompare(b.name));
   const allHtml = all.length
     ? `<div class="panel"><div class="list">${all
         .map((d) => {
@@ -1395,20 +1532,20 @@ ${
           const paid = sum(db.Payments.filter((pp) => pp.debtId === d.id));
           const done = (d.endMonth && d.endMonth < curM) || (d.totalBalance > 0 && paid >= d.totalBalance - EPS);
           return `<div class="li">${avatar(cat.icon, cat.color)}<div class="bd"><div class="t">${esc(d.name)} ${done ? statusBadge('paid').replace('Paid', 'Done') : ''}</div>
-<div class="s">${ico('repeat', 12)}Due every ${ordinal(d.dueDay)} · ${esc(durationText(d))}${
+<div class="s">${ownerChip(d.owner, user)}<span class="nw">${ico('repeat', 12)} Due every ${ordinal(d.dueDay)}</span>${durationText(d).split(' · ').map((p) => ` · <span class="nw">${esc(p)}</span>`).join('')}${
             d.totalBalance > 0 ? ` · ${fmt(Math.max(0, d.totalBalance - paid))} of ${fmt(d.totalBalance)} left` : ''
           }${d.notes ? ` · ${esc(d.notes)}` : ''}</div></div>
 <div class="r"><span class="amt">${fmt(d.monthly)}</span><span class="small muted">per month</span></div>
-<a class="xbtn e" href="/debts/${esc(d.id)}/edit?m=${m}" aria-label="Edit">${ico('edit', 17)}</a></div>`;
+${d.owner === user ? `<a class="xbtn e" href="/debts/${esc(d.id)}/edit?m=${m}" aria-label="Edit">${ico('edit', 17)}</a>` : `<span class="xbtn" title="Only ${esc(ownerName(d.owner))} can change this">${ico('lock', 16)}</span>`}</div>`;
         })
         .join('')}</div></div>`
     : '';
 
   const body = `${pastBanner(db)}
 <div class="chips"><span class="chip">Due <b>${fmt(s.debtsDue)}</b></span><span class="chip">${ico('checkCircle', 14)}Paid <b>${fmt(s.paid)}</b></span>
-<span class="chip">${ico('clock', 14)}Unpaid <b>${fmt(s.unpaid)}</b></span>${s.overdueCount ? `<span class="chip" style="border-color:#f8c4c4;color:var(--crit-t)">${ico('alert', 14)}${s.overdueCount} overdue</span>` : ''}</div>
-<div class="sech"><h2>Due in ${esc(monthLabel(m))}</h2><a class="btn sm" href="/add?type=debt&m=${m}&ret=/debts">${ico('plus', 16)}Add bill</a></div>
-${cards}
+<span class="chip">${ico('clock', 14)}Unpaid <b>${fmt(s.unpaid)}</b></span>${s.overdueCount ? `<span class="chip" style="border-color:#f8c4c4;color:var(--crit-t)">${ico('alert', 14)}${s.overdueCount} overdue</span>` : ''}
+<a class="btn sm" style="margin-left:auto" href="/add?type=debt&m=${m}&ret=/debts">${ico('plus', 16)}Add my bill</a></div>
+${sections}
 ${all.length ? `<div class="sech"><h2>All bills</h2><span class="small muted">${all.length} total</span></div>${allHtml}` : ''}`;
   return shell({ user, page: 'debts', m, title: 'Bills', body, q });
 }
@@ -1429,9 +1566,7 @@ function pageSpending(db, m, user, q) {
 <button class="btn" style="width:100%;margin-top:14px;padding:12px">${ico('check', 17)}Add spending</button>
 </form>`;
 
-  const people = PAYERS.filter((p) => p !== 'Joint')
-    .map((name) => ({ name, value: sum(s.expenses.filter((e) => e.spentBy === name)) }))
-    .filter((p) => p.value > 0);
+  const people = USER_KEYS.map((u) => ({ name: u === user ? 'You' : ownerName(u), value: sum(s.expenses.filter((e) => e.owner === u)) })).filter((p) => p.value > 0);
   const summary = `<div class="panel c7"><div class="panel-h"><h2>Spent in ${esc(monthLabel(m))}</h2><span class="small muted">${s.expenses.length} item${s.expenses.length === 1 ? '' : 's'}</span></div>
 ${
   s.spent > 0
@@ -1446,12 +1581,64 @@ ${people.length ? `<div class="small muted" style="margin:16px 0 6px">By person<
   const dayTitle = (d) => (d === today ? 'Today' : d === yest ? 'Yesterday' : new Date(d + 'T00:00').toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' }));
   const list = s.expenses.length
     ? `<div class="panel c12"><div class="panel-h"><h2>All spending</h2><b class="num">−${fmt(s.spent)}</b></div>${Object.entries(groups)
-        .map(([d, rows]) => `<div class="daygrp">${esc(dayTitle(d))} <span class="muted">· ${fmt(sum(rows))}</span></div><div class="list">${rows.map((e) => expenseRow(e, m, '/spending')).join('')}</div>`)
+        .map(([d, rows]) => `<div class="daygrp">${esc(dayTitle(d))} <span class="muted">· ${fmt(sum(rows))}</span></div><div class="list">${rows.map((e) => expenseRow(e, m, '/spending', true, user)).join('')}</div>`)
         .join('')}</div>`
     : '';
 
   const body = `<div class="grid">${quick}${summary}${list}</div>`;
   return shell({ user, page: 'spending', m, title: 'Spending', body, q });
+}
+
+function pageSavings(db, m, user, q) {
+  const sav = savingsBalance(db, m);
+  const rows = db.Savings.filter((r) => r.date.slice(0, 7) === m).sort((a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt));
+  const inM = sum(rows.filter((r) => r.kind === 'in'));
+  const outM = sum(rows.filter((r) => r.kind === 'out'));
+  const today = todayStr();
+
+  const hero = `<div class="hero savhero c7">
+  <div class="lbl">${ico('piggy', 15)}Joint savings · end of ${esc(monthLabel(m))}</div>
+  <div class="big">${fmt(sav.balance)}</div>
+  <div class="row3"><div><span>${ico('arrowUp', 13)}Added this month</span><b>${fmtS(inM)}</b></div><div><span>${ico('arrowDown', 13)}Taken out</span><b>${fmtS(outM)}</b></div>
+  <div><span>${ico('users', 13)}Moves</span><b>${rows.length}</b></div></div>
+  <div class="after">${Object.keys(USERS)
+    .map((u) => `<span>${ico('user', 14)}${esc(u === user ? 'You' : ownerName(u))} put in <b>${fmt(sav.byPerson[u] || 0)}</b></span>`)
+    .join('<span class="sep">·</span>')}</div>
+</div>`;
+
+  const quick = `<form class="panel c5 quick saveform" method="post" action="/savings">
+<div class="panel-h"><h2>Move money</h2></div>
+<input type="hidden" name="m" value="${m}"><input type="hidden" name="ret" value="/savings">
+<div class="pills" style="margin-bottom:12px"><label class="pill"><input type="radio" name="kind" value="in" checked><span>${ico('arrowUp', 14)}Put in</span></label><label class="pill"><input type="radio" name="kind" value="out"><span>${ico('arrowDown', 14)}Take out</span></label></div>
+<div class="qamt">₱<input name="amount" inputmode="decimal" placeholder="0.00" required autocomplete="off" aria-label="Amount"></div>
+<input class="field" name="note" maxlength="80" placeholder="Note (optional) e.g. Emergency fund">
+<div style="margin-top:12px">${dateChips('date', today.slice(0, 7) === m ? today : `${m}-01`, m)}</div>
+<button class="btn" style="width:100%;margin-top:14px;padding:12px">${ico('check', 17)}Save</button>
+<div class="fhint">Money you put in comes out of your money on hand. Taking out adds it back.</div>
+</form>`;
+
+  const groups = {};
+  for (const r of rows) (groups[r.date] = groups[r.date] || []).push(r);
+  const list = rows.length
+    ? `<div class="panel c12"><div class="panel-h"><h2>Savings moves in ${esc(monthLabel(m))}</h2></div>${Object.entries(groups)
+        .map(
+          ([d, rs]) => `<div class="daygrp">${esc(new Date(d + 'T00:00').toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' }))}</div><div class="list">${rs
+            .map((r) => {
+              const isIn = r.kind === 'in';
+              return `<div class="li">${avatar(isIn ? 'arrowUp' : 'arrowDown', isIn ? SERIES[2] : SERIES[1])}<div class="bd"><div class="t">${esc(r.note || (isIn ? 'Put in savings' : 'Taken out of savings'))}</div>
+<div class="s">${ownerChip(r.owner, user)}${dateLabel(r.date)}</div></div>
+<div class="r"><span class="amt${isIn ? ' inc' : ''}">${isIn ? '+' : '−'}${fmt(r.amount)}</span></div>${
+                r.owner === user
+                  ? `<form method="post" action="/savings/${esc(r.id)}/delete" data-confirm="Delete this savings entry (${fmt(r.amount)})?"><input type="hidden" name="m" value="${m}"><input type="hidden" name="ret" value="/savings"><button class="xbtn" aria-label="Delete">${ico('trash', 17)}</button></form>`
+                  : '<span class="xgap"></span>'
+              }</div>`;
+            })
+            .join('')}</div>`
+        )
+        .join('')}</div>`
+    : `<div class="panel c12"><div class="empty">${avatar('piggy', SERIES[2], 48)}<b>No savings moves in ${esc(monthLabel(m))}</b>Put money aside together. Both of you can add to it.</div></div>`;
+
+  return shell({ user, page: 'savings', m, title: 'Savings', body: `<div class="grid">${hero}${quick}${list}</div>`, q });
 }
 
 function ordinal(n) {
@@ -1472,8 +1659,8 @@ function pageAdd(type, m, ret, user, q) {
   const today = todayStr();
   const defDate = today.slice(0, 7) === m ? today : `${m}-01`;
   const tab = (t, label) => `<a href="/add?type=${t}&m=${m}&ret=${ret}" class="${type === t ? 'on' : ''}">${label}</a>`;
-  const tabs = `<div class="seg-tabs">${tab('spending', 'Spending')}${tab('income', 'Income')}${tab('debt', 'Bill')}</div>`;
-  const cls = { spending: ' spend', income: '', debt: ' debt' }[type];
+  const tabs = `<div class="seg-tabs">${tab('spending', 'Spending')}${tab('income', 'Income')}${tab('debt', 'Bill')}${tab('saving', 'Savings')}</div>`;
+  const cls = { spending: ' spend', income: '', debt: ' debt', saving: ' save' }[type];
   const head = (title) => `<div class="fhead${cls}"><div class="bar"><a href="${ret}?m=${m}" aria-label="Back">${ico('back', 18)}</a><h1>${title}</h1></div>${tabs}`;
   const hidden = `<input type="hidden" name="m" value="${m}"><input type="hidden" name="ret" value="${ret}">`;
   const by = (label) => `<div class="frow" style="border:0">${ico('user')}<div class="fx"><span class="fl">${label}</span><b>${esc(USERS[user].name)}</b></div></div>`;
@@ -1501,13 +1688,25 @@ ${by('Spent by')}
 ${by('Added by')}
 <div class="fhint" style="text-align:center;margin:4px 0 10px">Nothing is deducted automatically. Bills come off only when you tap Pay.</div>
 <div class="fsubmit"><button aria-label="Save income">${ico('check', 28)}</button></div></div></form>`;
+  } else if (type === 'saving') {
+    const bal = savingsBalance(shell.db || emptyDb()).balance;
+    form = `<form class="fcard saveform" method="post" action="/savings">${head('Joint savings')}
+<label>Amount</label><div class="bigamt">₱<input name="amount" inputmode="decimal" placeholder="0.00" required autofocus autocomplete="off"></div></div>
+<div class="fbody">${hidden}
+<div class="frow">${ico('piggy')}<div class="fx"><span class="fl">Put in or take out?</span><div class="pills"><label class="pill"><input type="radio" name="kind" value="in" checked><span>${ico('arrowUp', 14)}Put in</span></label><label class="pill"><input type="radio" name="kind" value="out"><span>${ico('arrowDown', 14)}Take out</span></label></div>
+<div class="fhint">Savings now: <b>${fmt(bal)}</b>. Both of you share this fund.</div></div></div>
+<div class="frow">${ico('note')}<div class="fx"><span class="fl">Note (optional)</span><input name="note" maxlength="80" placeholder="e.g. Emergency fund, Christmas"></div></div>
+<div class="frow">${ico('calendar')}<div class="fx"><span class="fl">Date</span>${dateChips('date', defDate, m)}</div></div>
+${by('By')}
+<div class="fsubmit"><button aria-label="Save">${ico('check', 28)}</button></div></div></form>`;
   } else {
     form = `<form class="fcard debtform" method="post" action="/debts">${head('New bill')}
 <label>Amount per month</label><div class="bigamt">₱<input name="monthly" inputmode="decimal" placeholder="0.00" required autofocus autocomplete="off"></div></div>
 <div class="fbody">${hidden}${debtFields({}, m)}
+${by('Your bill')}<div class="fhint" style="text-align:center;margin:0 0 10px">Only you can pay, edit or delete it. ${esc(USER_KEYS.filter((u) => u !== user).map(ownerName).join(', ') || 'Your partner')} can see it.</div>
 <div class="fsubmit"><button aria-label="Save bill">${ico('check', 28)}</button></div></div></form>`;
   }
-  const titles = { spending: 'Add spending', income: 'Add income', debt: 'Add bill' };
+  const titles = { spending: 'Add spending', income: 'Add income', debt: 'Add bill', saving: 'Savings' };
   return shell({ user, page: ret === '/' ? 'overview' : ret.slice(1), m, title: titles[type], body: `<div class="formwrap">${form}</div>`, q, focus: true });
 }
 
@@ -1604,7 +1803,7 @@ app.use((req, res, next) => {
   );
 });
 
-const RETURN_PATHS = ['/', '/income', '/debts', '/spending'];
+const RETURN_PATHS = ['/', '/income', '/debts', '/spending', '/savings'];
 const retOf = (v, fallback = '/') => (RETURN_PATHS.includes(v) ? v : fallback);
 const monthOf = (v) => {
   const m = isMonth(v) ? v : todayStr().slice(0, 7);
@@ -1643,7 +1842,7 @@ app.use(async (req, res, next) => {
   next();
 });
 
-const PAGES = { '/': pageOverview, '/debts': pageDebts, '/spending': pageSpending, '/income': pageIncome };
+const PAGES = { '/': pageOverview, '/debts': pageDebts, '/spending': pageSpending, '/income': pageIncome, '/savings': pageSavings };
 for (const [p, render] of Object.entries(PAGES)) {
   app.get(p, async (req, res) => {
     const db = await loadDb();
@@ -1681,8 +1880,8 @@ app.get('/history', (req, res) => res.redirect(`/debts?m=${monthOf(req.query.m)}
 
 app.get('/add', async (req, res) => {
   shell.db = await loadDb();
-  const type = ['income', 'debt', 'spending'].includes(req.query.type) ? req.query.type : 'spending';
-  const fallback = { income: '/income', debt: '/debts', spending: '/spending' }[type];
+  const type = ['income', 'debt', 'spending', 'saving'].includes(req.query.type) ? req.query.type : 'spending';
+  const fallback = { income: '/income', debt: '/debts', spending: '/spending', saving: '/savings' }[type];
   res.send(pageAdd(type, monthOf(req.query.m), retOf(req.query.ret, fallback), req.user, req.query));
 });
 
@@ -1706,7 +1905,7 @@ app.post('/import', express.raw({ type: 'application/octet-stream', limit: '4mb'
     await mutate((db) => Object.assign(db, imported));
     res.json({
       ok: true,
-      message: `Restored ${imported.Income.length} income, ${imported.Debts.length} bills, ${imported.Payments.length} payments and ${imported.Expenses.length} spending entries.`,
+      message: `Restored ${imported.Income.length} income, ${imported.Debts.length} bills, ${imported.Payments.length} payments, ${imported.Expenses.length} spending and ${imported.Savings.length} savings entries.`,
     });
   } catch (e) {
     if (!(e instanceof UserError)) console.error(e);
@@ -1725,7 +1924,7 @@ app.post('/income', async (req, res) => {
   if (amount == null) return fail('Please enter an amount greater than zero.');
   if (!source) return fail('Please enter where the income came from.');
   await mutate((db) => {
-    db.Income.push({ id: newId(), date: b.date, source, type: incomeType(b.type).name, amount, addedBy: req.userName, createdAt: nowIso() });
+    db.Income.push({ id: newId(), date: b.date, source, type: incomeType(b.type).name, amount, addedBy: req.userName, createdAt: nowIso(), owner: req.user });
   });
   back(req, res, 'msg', `Added ${fmt(amount)} from ${source}.`, { m: b.date.slice(0, 7), ret: retOf(b.ret, '/income') });
 });
@@ -1733,6 +1932,7 @@ app.post('/income', async (req, res) => {
 app.post('/income/:id/delete', async (req, res) => {
   const found = await mutate((db) => {
     const i = db.Income.findIndex((r) => r.id === req.params.id);
+    if (i >= 0 && db.Income[i].owner !== req.user) throw new UserError(`Only ${ownerName(db.Income[i].owner)} can change this.`);
     if (i >= 0) db.Income.splice(i, 1);
     return i >= 0;
   });
@@ -1749,7 +1949,7 @@ app.post('/expenses', async (req, res) => {
   if (b.date < `${START_MONTH}-01`) return fail(`Your budget starts in ${monthLabel(START_MONTH)}. If this money is for ${monthLabel(START_MONTH).split(' ')[0]}, date it ${monthLabel(START_MONTH).split(' ')[0]} 1.`);
   const category = expenseCat(b.category).name;
   await mutate((db) => {
-    db.Expenses.push({ id: newId(), date: b.date, category, note: clean(b.note, 80), amount, spentBy: req.userName, createdAt: nowIso() });
+    db.Expenses.push({ id: newId(), date: b.date, category, note: clean(b.note, 80), amount, spentBy: req.userName, createdAt: nowIso(), owner: req.user });
   });
   back(req, res, 'msg', `Added ${fmt(amount)} for ${category}.`, { m: b.date.slice(0, 7), ret: retOf(b.ret, '/spending') });
 });
@@ -1757,10 +1957,44 @@ app.post('/expenses', async (req, res) => {
 app.post('/expenses/:id/delete', async (req, res) => {
   const found = await mutate((db) => {
     const i = db.Expenses.findIndex((r) => r.id === req.params.id);
+    if (i >= 0 && db.Expenses[i].owner !== req.user) throw new UserError(`Only ${ownerName(db.Expenses[i].owner)} can change this.`);
     if (i >= 0) db.Expenses.splice(i, 1);
     return i >= 0;
   });
   back(req, res, found ? 'msg' : 'err', found ? 'Spending entry deleted.' : 'That entry no longer exists.');
+});
+
+// Joint savings
+app.post('/savings', async (req, res) => {
+  const b = req.body;
+  const amount = parseAmount(b.amount);
+  const kind = b.kind === 'out' ? 'out' : 'in';
+  const fail = (msg) => res.redirect(`/add?type=saving&m=${monthOf(b.m)}&ret=${retOf(b.ret, '/savings')}&err=${encodeURIComponent(msg)}`);
+  if (amount == null) return fail('Please enter an amount greater than zero.');
+  if (!isDate(b.date)) return fail('Please enter a valid date.');
+  if (b.date < `${START_MONTH}-01`) return fail(`Your budget starts in ${monthLabel(START_MONTH)}.`);
+  await mutate((db) => {
+    if (kind === 'out') {
+      const bal = savingsBalance(db).balance;
+      if (amount > bal + EPS) throw new UserError(`You can only take out up to ${fmt(Math.max(0, bal))}. That's all that is in savings.`);
+    }
+    db.Savings.push({ id: newId(), date: b.date, kind, amount, note: clean(b.note, 80), owner: req.user, createdAt: nowIso() });
+  });
+  back(req, res, 'msg', kind === 'in' ? `Put ${fmt(amount)} into savings.` : `Took ${fmt(amount)} out of savings.`, { m: b.date.slice(0, 7), ret: retOf(b.ret, '/savings') });
+});
+
+app.post('/savings/:id/delete', async (req, res) => {
+  const found = await mutate((db) => {
+    const i = db.Savings.findIndex((r) => r.id === req.params.id);
+    if (i < 0) return false;
+    if (db.Savings[i].owner !== req.user) throw new UserError(`Only ${ownerName(db.Savings[i].owner)} can change this.`);
+    const r = db.Savings[i];
+    if (r.kind === 'in' && savingsBalance(db).balance - r.amount < -EPS)
+      throw new UserError('Deleting this would make savings go below zero. Delete the take-out first.');
+    db.Savings.splice(i, 1);
+    return true;
+  });
+  back(req, res, found ? 'msg' : 'err', found ? 'Savings entry deleted.' : 'That entry no longer exists.', { ret: '/savings' });
 });
 
 // Bills
@@ -1789,7 +2023,7 @@ app.post('/debts', async (req, res) => {
   const { error, value } = readDebtForm(b);
   if (error) return res.redirect(`/add?type=debt&m=${monthOf(b.m)}&ret=${retOf(b.ret, '/debts')}&err=${encodeURIComponent(error)}`);
   await mutate((db) => {
-    db.Debts.push({ id: newId(), ...value, createdAt: nowIso() });
+    db.Debts.push({ id: newId(), ...value, createdAt: nowIso(), owner: req.user });
   });
   back(req, res, 'msg', `Added “${value.name}”.`, { ret: retOf(b.ret, '/debts') });
 });
@@ -1800,6 +2034,7 @@ app.get('/debts/:id/edit', async (req, res) => {
   const d = db.Debts.find((x) => x.id === req.params.id);
   const m = monthOf(req.query.m);
   if (!d) return back(req, res, 'err', 'That bill no longer exists.', { m, ret: '/debts' });
+  if (d.owner !== req.user) return back(req, res, 'err', `Only ${ownerName(d.owner)} can edit “${d.name}”.`, { m, ret: '/debts' });
   res.send(pageEditDebt(d, m, req.user, req.query));
 });
 
@@ -1810,6 +2045,7 @@ app.post('/debts/:id', async (req, res) => {
   const found = await mutate((db) => {
     const d = db.Debts.find((x) => x.id === req.params.id);
     if (!d) return false;
+    if (d.owner !== req.user) throw new UserError(`Only ${ownerName(d.owner)} can change this.`);
     Object.assign(d, value);
     for (const p of db.Payments) if (p.debtId === d.id) p.debtName = d.name;
     return true;
@@ -1821,6 +2057,7 @@ app.post('/debts/:id/delete', async (req, res) => {
   const name = await mutate((db) => {
     const i = db.Debts.findIndex((x) => x.id === req.params.id);
     if (i < 0) return null;
+    if (db.Debts[i].owner !== req.user) throw new UserError(`Only ${ownerName(db.Debts[i].owner)} can change this.`);
     const [d] = db.Debts.splice(i, 1);
     db.Payments = db.Payments.filter((p) => p.debtId !== d.id);
     return d.name;
@@ -1835,10 +2072,11 @@ app.post('/payments', async (req, res) => {
   const amount = parseAmount(b.amount);
   if (amount == null) return back(req, res, 'err', 'Please enter a payment amount greater than zero.');
   if (!isDate(b.paidDate)) return back(req, res, 'err', 'Please enter a valid payment date.');
-  const paidBy = PAYERS.includes(b.paidBy) ? b.paidBy : req.userName;
+  const paidBy = req.userName;
   const r = await mutate((db) => {
     const d = db.Debts.find((x) => x.id === b.debtId);
     if (!d) return null;
+    if (d.owner !== req.user) throw new UserError(`“${d.name}” is ${ownerName(d.owner)}'s bill. Only ${ownerName(d.owner)} can pay it here.`);
     db.Payments.push({ id: newId(), debtId: d.id, debtName: d.name, month: m, amount, paidDate: b.paidDate, paidBy, createdAt: nowIso() });
     const after = debtsForMonth(db, m).find((x) => x.debt.id === d.id);
     return { name: d.name, left: after ? after.unpaid : 0, over: after ? after.paidNow - after.due : 0 };
@@ -1857,7 +2095,10 @@ app.post('/payments', async (req, res) => {
 app.post('/payments/:id/delete', async (req, res) => {
   const p = await mutate((db) => {
     const i = db.Payments.findIndex((x) => x.id === req.params.id);
-    return i >= 0 ? db.Payments.splice(i, 1)[0] : null;
+    if (i < 0) return null;
+    const d = db.Debts.find((x) => x.id === db.Payments[i].debtId);
+    if (d && d.owner !== req.user) throw new UserError(`Only ${ownerName(d.owner)} can change this.`);
+    return db.Payments.splice(i, 1)[0];
   });
   if (!p) return back(req, res, 'err', 'That payment was already removed.');
   back(req, res, 'msg', `Undid ${fmt(p.amount)} payment on “${p.debtName}”.`);

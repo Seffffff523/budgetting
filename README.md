@@ -73,7 +73,14 @@ Changed passwords are stored as scrambled hashes, never as readable text. Online
 
 **Forgot a password?** Change that person's password in `APP_USERS` (Vercel) or `LOCAL_USERS` (`server.js`), then redeploy or restart. The password you set there works again and replaces the one they chose.
 
+## Who can change what
+
+- Each bill, income and spending entry belongs to whoever added it. Both of you see everything, and the totals add up both of you.
+- Only the owner can pay, edit, delete or undo payments on their own bills, and only the owner can delete their own income and spending. The other person sees a lock instead.
+- **Savings** is one joint fund. Either of you can put money in or take it out; you can't take out more than what's there. Money put into savings comes out of money on hand.
+- Entries made before owners existed go to the person whose name was saved on them. Bills had no name, so they go to the first login in `APP_USERS` (Owen).
+
 ## Notes
 
-- Restoring only accepts files that have the sheets **Income**, **Debts** and **Payments** (and optionally **Expenses**, which holds your spending), with the columns in the same order the app writes them. You can edit amounts, dates and names in Excel and restore the file.
+- Restoring only accepts files that have the sheets **Income**, **Debts** and **Payments** (and optionally **Expenses**, which holds your spending, and **Savings**), with the columns in the same order the app writes them. You can edit amounts, dates and names in Excel and restore the file.
 - Your real `budget.xlsx`, `.session-secret` and `.env` files are ignored by git, so they never get uploaded.
