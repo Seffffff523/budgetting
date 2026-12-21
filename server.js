@@ -1,13 +1,22 @@
 'use strict';
 /*
  * Household budget — single-file Express app for two people.
- * Data lives in budget.xlsx (sheets: Income, Debts, Payments).
  *
- *   npm install
- *   npm start            -> http://localhost:3000  (also reachable from phones on the same Wi-Fi)
+ * Storage:
+ *   - Online (Vercel): Upstash Redis, used automatically when its env vars are present
+ *     (KV_REST_API_URL + KV_REST_API_TOKEN, or UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN).
+ *     The data can always be downloaded as / restored from an Excel file.
+ *   - Local: budget.xlsx next to this file (sheets: Income, Debts, Payments).
  *
- * Change the usernames/passwords in USERS below before using it.
- * Close budget.xlsx in Excel before saving from the app (Excel locks the file while it is open).
+ * Local:   npm install && npm start   -> http://localhost:3000
+ * Vercel:  see README.md
+ *
+ * Settings (environment variables):
+ *   APP_USERS       username:password:Display Name, comma separated
+ *                   e.g.  yousef:s3cret:Yousef,wife:an0ther:Wife
+ *   SESSION_SECRET  optional; random string used to sign login cookies
+ *   APP_TZ          optional; time zone for "today" (default Asia/Manila)
+ *   APP_START_MONTH optional; first month of the budget, YYYY-MM (default 2027-01)
  */
 const express = require('express');
 const ExcelJS = require('exceljs');
@@ -16,19 +25,38 @@ const fs = require('fs');
 const path = require('path');
 
 const PORT = Number(process.env.PORT) || 3000;
+const ON_VERCEL = !!process.env.VERCEL;
 const DATA_FILE = process.env.BUDGET_FILE || path.join(__dirname, 'budget.xlsx');
+const TZ = process.env.APP_TZ || 'Asia/Manila';
+// Budget starts here: earlier months are never shown or counted.
+const START_MONTH = /^\d{4}-(0[1-9]|1[0-2])$/.test(process.env.APP_START_MONTH || '') ? process.env.APP_START_MONTH : '2027-01';
+const REDIS_URL = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
+const REDIS_TOKEN = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
 
-// ---- Users: CHANGE THESE PASSWORDS -------------------------------------------
-const USERS = {
-  yousef: { password: 'change-me-1', name: 'Yousef' },
-  wife: { password: 'change-me-2', name: 'Wife' },
-};
+// ---- Users --------------------------------------------------------------------
+// Local fallback only. Online, set APP_USERS in Vercel instead (never commit real passwords).
+const LOCAL_USERS = 'yousef:change-me-1:Yousef,wife:change-me-2:Wife';
+function parseUsers(spec) {
+  const users = {};
+  for (const part of String(spec || '').split(',')) {
+    const [u, pw, ...rest] = part.split(':');
+    const username = (u || '').trim().toLowerCase();
+    if (!/^[a-z0-9_-]{1,40}$/.test(username) || !pw) continue;
+    users[username] = { password: pw.trim(), name: (rest.join(':').trim() || username).slice(0, 30) };
+  }
+  return users;
+}
+const USERS = parseUsers(process.env.APP_USERS || (ON_VERCEL ? '' : LOCAL_USERS));
 const PAYERS = [...Object.values(USERS).map((u) => u.name), 'Joint'];
 
-// ---- Session secret (persisted so restarts don't log everyone out) -----------
+// ---- Session secret -----------------------------------------------------------
 const SECRET_FILE = path.join(__dirname, '.session-secret');
 const SECRET = (() => {
   if (process.env.SESSION_SECRET) return process.env.SESSION_SECRET;
+  if (ON_VERCEL) {
+    // Stable across cold starts without extra setup: derived from other secrets.
+    return crypto.createHash('sha256').update(`budget|${process.env.APP_USERS}|${REDIS_TOKEN}`).digest('hex');
+  }
   try {
     return fs.readFileSync(SECRET_FILE, 'utf8').trim();
   } catch {
@@ -40,7 +68,7 @@ const SECRET = (() => {
 const COOKIE = 'budget_session';
 const SESSION_DAYS = 30;
 
-// ---- Excel "database" ---------------------------------------------------------
+// ---- Data schema (also the Excel layout) --------------------------------------
 const SCHEMA = {
   Income: [
     { key: 'id', header: 'ID', width: 11 },
@@ -72,7 +100,19 @@ const SCHEMA = {
     { key: 'paidBy', header: 'Paid By', width: 12 },
     { key: 'createdAt', header: 'Created At', width: 22 },
   ],
+  Expenses: [
+    { key: 'id', header: 'ID', width: 11 },
+    { key: 'date', header: 'Date', type: 'date', width: 12 },
+    { key: 'category', header: 'Category', width: 14 },
+    { key: 'note', header: 'Note', width: 28 },
+    { key: 'amount', header: 'Amount', type: 'number', money: true, width: 14 },
+    { key: 'spentBy', header: 'Spent By', width: 12 },
+    { key: 'createdAt', header: 'Created At', width: 22 },
+  ],
 };
+const emptyDb = () => ({ Income: [], Debts: [], Payments: [], Expenses: [] });
+
+class UserError extends Error {}
 
 function cellVal(v, type) {
   if (v && typeof v === 'object' && !(v instanceof Date)) {
@@ -91,29 +131,44 @@ function cellVal(v, type) {
   return v == null ? '' : String(v).trim();
 }
 
-async function loadDb() {
-  const db = { Income: [], Debts: [], Payments: [] };
-  if (!fs.existsSync(DATA_FILE)) return db;
-  const wb = new ExcelJS.Workbook();
-  await wb.xlsx.readFile(DATA_FILE);
+/** Coerce any stored/imported record set into the schema's shape. */
+function normalizeDb(raw) {
+  const db = emptyDb();
   for (const [name, cols] of Object.entries(SCHEMA)) {
-    const ws = wb.getWorksheet(name);
-    if (!ws) continue;
-    ws.eachRow((row, i) => {
-      if (i === 1) return;
+    for (const r of (raw && Array.isArray(raw[name]) && raw[name]) || []) {
       const rec = {};
-      cols.forEach((c, j) => (rec[c.key] = cellVal(row.getCell(j + 1).value, c.type)));
+      for (const c of cols) rec[c.key] = cellVal(r[c.key], c.type);
       if (rec.id) db[name].push(rec);
-    });
+    }
   }
   return db;
 }
 
-async function saveDb(db) {
+function workbookToDb(wb, { strict = false } = {}) {
+  const raw = emptyDb();
+  for (const [name, cols] of Object.entries(SCHEMA)) {
+    const ws = wb.getWorksheet(name);
+    if (!ws) {
+      if (strict && name !== 'Expenses') throw new UserError(`That file has no "${name}" sheet. Upload a file downloaded from this app.`);
+      continue;
+    }
+    ws.eachRow((row, i) => {
+      if (i === 1) return;
+      const rec = {};
+      cols.forEach((c, j) => (rec[c.key] = row.getCell(j + 1).value));
+      raw[name].push(rec);
+    });
+  }
+  return normalizeDb(raw);
+}
+
+function dbToWorkbook(db) {
   const wb = new ExcelJS.Workbook();
   wb.creator = 'Household Budget';
-  db.Income.sort((a, b) => a.date.localeCompare(b.date));
-  db.Payments.sort((a, b) => a.month.localeCompare(b.month) || a.paidDate.localeCompare(b.paidDate));
+  const income = [...db.Income].sort((a, b) => a.date.localeCompare(b.date));
+  const payments = [...db.Payments].sort((a, b) => a.month.localeCompare(b.month) || a.paidDate.localeCompare(b.paidDate));
+  const expenses = [...db.Expenses].sort((a, b) => a.date.localeCompare(b.date));
+  const rows = { Income: income, Debts: db.Debts, Payments: payments, Expenses: expenses };
   for (const [name, cols] of Object.entries(SCHEMA)) {
     const ws = wb.addWorksheet(name, { views: [{ state: 'frozen', ySplit: 1 }] });
     ws.columns = cols.map((c) => ({
@@ -125,37 +180,86 @@ async function saveDb(db) {
     const head = ws.getRow(1);
     head.font = { bold: true, color: { argb: 'FFFFFFFF' } };
     head.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1D2330' } };
-    for (const r of db[name]) {
-      ws.addRow(cols.map((c) => (c.optional && !r[c.key] ? null : r[c.key])));
-    }
+    for (const r of rows[name]) ws.addRow(cols.map((c) => (c.optional && !r[c.key] ? null : r[c.key])));
   }
-  const tmp = DATA_FILE + '.tmp';
-  await wb.xlsx.writeFile(tmp);
-  try {
-    await fs.promises.rename(tmp, DATA_FILE);
-  } catch (e) {
-    await fs.promises.unlink(tmp).catch(() => {});
-    if (['EBUSY', 'EPERM', 'EACCES'].includes(e.code)) {
-      throw new UserError('budget.xlsx is open in another program (Excel?). Close it and try again.');
-    }
-    throw e;
-  }
+  return wb;
 }
 
-// Serialize every read-modify-write so two people saving at once can't clobber each other.
+// ---- Storage backends ---------------------------------------------------------
+// Each store: load() -> { db, version }, save(db, version) -> true, or false if
+// someone else saved in between (the caller then retries on fresh data).
+
+const excelStore = {
+  kind: 'excel',
+  async load() {
+    if (!fs.existsSync(DATA_FILE)) return { db: emptyDb(), version: null };
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.readFile(DATA_FILE);
+    return { db: workbookToDb(wb), version: null };
+  },
+  async save(db) {
+    const tmp = DATA_FILE + '.tmp';
+    await dbToWorkbook(db).xlsx.writeFile(tmp);
+    try {
+      await fs.promises.rename(tmp, DATA_FILE);
+    } catch (e) {
+      await fs.promises.unlink(tmp).catch(() => {});
+      if (['EBUSY', 'EPERM', 'EACCES'].includes(e.code)) {
+        throw new UserError('budget.xlsx is open in another program (Excel?). Close it and try again.');
+      }
+      throw e;
+    }
+    return true;
+  },
+};
+
+const KEY_DATA = 'budget:data';
+const KEY_VER = 'budget:version';
+// Compare-and-set: only write if nobody saved since we read.
+const CAS_SCRIPT = `
+local v = redis.call('GET', KEYS[2])
+if (v or '0') ~= ARGV[1] then return 0 end
+redis.call('SET', KEYS[1], ARGV[2])
+redis.call('SET', KEYS[2], ARGV[3])
+return 1`;
+
+function makeRedisStore() {
+  const { Redis } = require('@upstash/redis');
+  const redis = new Redis({ url: REDIS_URL, token: REDIS_TOKEN, automaticDeserialization: false });
+  return {
+    kind: 'redis',
+    async load() {
+      const [data, ver] = await redis.mget(KEY_DATA, KEY_VER);
+      return { db: data ? normalizeDb(JSON.parse(data)) : emptyDb(), version: ver || '0' };
+    },
+    async save(db, version) {
+      const next = String(Number(version || 0) + 1);
+      const ok = await redis.eval(CAS_SCRIPT, [KEY_DATA, KEY_VER], [version || '0', JSON.stringify(db), next]);
+      return Number(ok) === 1;
+    },
+  };
+}
+
+const store = REDIS_URL && REDIS_TOKEN ? makeRedisStore() : ON_VERCEL ? null : excelStore;
+
+async function loadDb() {
+  return (await store.load()).db;
+}
+
+// Serialize writes inside this process, and retry if another server instance won a race.
 let queue = Promise.resolve();
 function mutate(fn) {
   const run = queue.then(async () => {
-    const db = await loadDb();
-    const result = await fn(db);
-    await saveDb(db);
-    return result;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const { db, version } = await store.load();
+      const result = await fn(db);
+      if (await store.save(db, version)) return result;
+    }
+    throw new UserError('Your partner was saving at the same moment. Please try again.');
   });
   queue = run.catch(() => {});
   return run;
 }
-
-class UserError extends Error {}
 
 // ---- Helpers ------------------------------------------------------------------
 const peso = new Intl.NumberFormat('en-PH', { style: 'currency', currency: 'PHP' });
@@ -168,10 +272,10 @@ const newId = () => crypto.randomBytes(4).toString('hex');
 const nowIso = () => new Date().toISOString();
 const EPS = 0.005;
 
-function todayStr() {
-  const d = new Date();
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-}
+// Dates follow APP_TZ (default Asia/Manila), not the server's clock zone (UTC on Vercel).
+const ymdFmt = new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' });
+const dayStr = (offsetDays = 0) => ymdFmt.format(new Date(Date.now() + offsetDays * 864e5));
+const todayStr = () => dayStr(0);
 function addMonths(m, n) {
   let [y, mo] = m.split('-').map(Number);
   mo += n;
@@ -252,10 +356,13 @@ function monthSummary(db, m) {
   const debtsDue = sum(debts, (x) => x.due);
   const paid = sum(debts, (x) => x.paidNow);
   const unpaid = sum(debts, (x) => x.unpaid);
-  const cashOnHand = totalIncome - paid;
+  const expenses = db.Expenses.filter((e) => e.date.slice(0, 7) === m).sort((a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt));
+  const spent = sum(expenses);
+  // Money on hand: bills are deducted only once they are marked paid.
+  const cashOnHand = totalIncome - paid - spent;
   const leftAfterDebts = cashOnHand - unpaid;
   const overdueCount = debts.filter((x) => x.status === 'overdue').length;
-  return { income, debts, totalIncome, debtsDue, paid, unpaid, cashOnHand, leftAfterDebts, overdueCount };
+  return { income, debts, expenses, totalIncome, debtsDue, paid, unpaid, spent, cashOnHand, leftAfterDebts, overdueCount };
 }
 
 /** Unpaid debts from months before the current one (last 24 months). */
@@ -264,6 +371,7 @@ function pastOverdue(db) {
   const starts = db.Debts.map((d) => d.startMonth).filter(isMonth).sort();
   if (!starts.length) return [];
   let m = starts[0] < addMonths(cur, -24) ? addMonths(cur, -24) : starts[0];
+  if (m < START_MONTH) m = START_MONTH;
   const out = [];
   for (; m < cur; m = addMonths(m, 1)) {
     for (const x of debtsForMonth(db, m)) if (x.unpaid > EPS) out.push({ month: m, ...x });
@@ -300,7 +408,7 @@ function readSession(token) {
 function setCookie(res, value, maxAgeSec) {
   res.setHeader(
     'Set-Cookie',
-    `${COOKIE}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAgeSec}`
+    `${COOKIE}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAgeSec}${ON_VERCEL ? '; Secure' : ''}`
   );
 }
 
@@ -319,6 +427,23 @@ const INCOME_TYPE_META = [
   { name: 'Refund', icon: 'undo' },
   { name: 'Other', icon: 'coins' },
 ];
+const EXPENSE_CATS = [
+  { name: 'Food', icon: 'utensils' },
+  { name: 'Groceries', icon: 'cart' },
+  { name: 'Load', icon: 'phone' },
+  { name: 'Transport', icon: 'bus' },
+  { name: 'Shopping', icon: 'bag' },
+  { name: 'Health', icon: 'heart' },
+  { name: 'Household', icon: 'home' },
+  { name: 'Personal', icon: 'user' },
+  { name: 'Others', icon: 'coins' },
+];
+function expenseCat(c) {
+  let i = EXPENSE_CATS.findIndex((x) => x.name.toLowerCase() === String(c || '').toLowerCase());
+  if (i < 0) i = EXPENSE_CATS.length - 1; // unknown categories fold into "Others"
+  return { ...EXPENSE_CATS[i], color: i === EXPENSE_CATS.length - 1 ? GRAY : SERIES[i] };
+}
+
 function incomeType(t) {
   let i = INCOME_TYPE_META.findIndex((x) => x.name.toLowerCase() === String(t || '').toLowerCase());
   if (i < 0) i = INCOME_TYPE_META.length - 1; // unknown types fold into "Other"
@@ -351,6 +476,12 @@ const ICONS = {
   chevR: '<path d="m9 18 6-6-6-6"/>',
   back: '<path d="M19 12H5M12 19l-7-7 7-7"/>',
   logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>',
+  utensils: '<path d="M3 2v7c0 1.1.9 2 2 2h4a2 2 0 0 0 2-2V2"/><path d="M7 2v20"/><path d="M21 15V2a5 5 0 0 0-5 5v6c0 1.1.9 2 2 2h3Zm0 0v7"/>',
+  cart: '<circle cx="8" cy="21" r="1"/><circle cx="19" cy="21" r="1"/><path d="M2.05 2.05h2l2.66 12.42a2 2 0 0 0 2 1.58h9.78a2 2 0 0 0 1.95-1.57l1.65-7.43H5.12"/>',
+  bus: '<path d="M8 6v6M15 6v6M2 12h19.6"/><path d="M18 18h3s.5-1.7.8-2.8c.1-.4.2-.8.2-1.2 0-.4-.1-.8-.2-1.2l-1.4-5C20.1 6.8 19.1 6 18 6H4a2 2 0 0 0-2 2v10h3"/><circle cx="7" cy="18" r="2"/><path d="M9 18h5"/><circle cx="16" cy="18" r="2"/>',
+  bag: '<path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4Z"/><path d="M3 6h18"/><path d="M16 10a4 4 0 0 1-8 0"/>',
+  heart: '<path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/>',
+  upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>',
   download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
   home: '<path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>',
   car: '<path d="M19 17h2c.6 0 1-.4 1-1v-3c0-.9-.7-1.7-1.5-1.9C18.7 10.6 16 10 16 10s-1.3-1.4-2.2-2.3c-.5-.4-1.1-.7-1.8-.7H5c-.6 0-1.1.4-1.4.9l-1.4 2.9A3.7 3.7 0 0 0 2 12v4c0 .6.4 1 1 1h2"/><circle cx="7" cy="17" r="2"/><path d="M9 17h6"/><circle cx="17" cy="17" r="2"/>',
@@ -415,8 +546,8 @@ function niceStep(max, ticks = 4) {
   const p = 10 ** Math.floor(Math.log10(raw));
   return [1, 2, 2.5, 5, 10].map((k) => k * p).find((s) => s >= raw);
 }
-function longDate(d = new Date()) {
-  return d.toLocaleDateString('en-US', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+function longDate() {
+  return new Date().toLocaleDateString('en-US', { timeZone: TZ, weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
 }
 function whenText(x) {
   if (x.status === 'paid') return 'Paid';
@@ -454,72 +585,6 @@ function donut(segments, centerValue, centerLabel) {
 <div class="donut-c"><b>${centerValue}</b><span>${esc(centerLabel)}</span></div></div>`;
 }
 
-/** Ring meter: share of this month's debts already paid. */
-function ring(pct, color, label) {
-  const p = Math.max(0, Math.min(1, pct));
-  return `<div class="donut"><svg viewBox="0 0 120 120" role="img" aria-label="${Math.round(p * 100)}% ${esc(label)}">
-<circle cx="60" cy="60" r="${R}" fill="none" stroke="#cce3fd" stroke-width="13"/>
-${p > 0 ? `<circle cx="60" cy="60" r="${R}" fill="none" stroke="${color}" stroke-width="13" stroke-linecap="round"
- stroke-dasharray="${(p * CIRC).toFixed(2)} ${CIRC.toFixed(2)}" transform="rotate(-90 60 60)"/>` : ''}
-</svg><div class="donut-c"><b>${Math.round(p * 100)}%</b><span>${esc(label)}</span></div></div>`;
-}
-
-/** Grouped columns: income vs debts due for the 6 months ending at `m`. */
-function columnChart(db, m) {
-  const months = [];
-  for (let i = 5; i >= 0; i--) months.push(addMonths(m, -i));
-  const rows = months.map((mm) => {
-    const s = monthSummary(db, mm);
-    return { m: mm, income: s.totalIncome, debts: s.debtsDue, paid: s.paid };
-  });
-  const max = Math.max(...rows.map((r) => Math.max(r.income, r.debts)));
-  const step = niceStep(max);
-  const top = step * Math.max(1, Math.ceil(max / step));
-  const ticks = [];
-  for (let v = 0; v <= top + 0.001; v += step) ticks.push(v);
-  const h = (v) => `${((v / top) * 100).toFixed(2)}%`;
-  const short = (mm) => new Date(+mm.slice(0, 4), +mm.slice(5) - 1, 1).toLocaleString('en-US', { month: 'short' });
-
-  return `<div class="legend"><span><i style="background:${SERIES[0]}"></i>Income</span><span><i style="background:${SERIES[1]}"></i>Debts due</span></div>
-<div class="cchart">
-  <div class="cplot">
-    ${ticks.map((t) => `<div class="gl${t === 0 ? ' base' : ''}" style="bottom:${h(t)}"><span>${compact(t)}</span></div>`).join('')}
-    <div class="cols">${rows
-      .map(
-        (r) => `<a class="col${r.m === m ? ' cur' : ''}" href="/?m=${r.m}" data-tip="${esc(
-          `${monthLabel(r.m)}\nIncome: ${fmt(r.income)}\nDebts due: ${fmt(r.debts)}\nPaid: ${fmt(r.paid)}`
-        )}"><span class="bars">${r.income > 0 ? `<i style="height:${h(r.income)};background:${SERIES[0]}"></i>` : '<i class="z"></i>'}${
-          r.debts > 0 ? `<i style="height:${h(r.debts)};background:${SERIES[1]}"></i>` : '<i class="z"></i>'
-        }</span></a>`
-      )
-      .join('')}</div>
-  </div>
-  <div class="xl">${rows.map((r) => `<span class="${r.m === m ? 'cur' : ''}">${short(r.m)}</span>`).join('')}</div>
-</div>
-<details class="tbl"><summary>View as table</summary><table><thead><tr><th>Month</th><th>Income</th><th>Debts due</th><th>Paid</th></tr></thead><tbody>${rows
-    .map((r) => `<tr><td>${esc(shortMonth(r.m))}</td><td>${fmt(r.income)}</td><td>${fmt(r.debts)}</td><td>${fmt(r.paid)}</td></tr>`)
-    .join('')}</tbody></table></details>`;
-}
-
-/** Segmented bar (one whole split into parts) with legend. */
-function segBar(parts) {
-  const total = sum(parts, (p) => p.value);
-  if (total <= 0) return '';
-  return `<div class="seg">${parts
-    .filter((p) => p.value > 0)
-    .map(
-      (p) =>
-        `<i style="flex:${p.value};background:${p.color}" data-tip="${esc(`${p.label}\n${fmt(p.value)} · ${Math.round((p.value / total) * 100)}%`)}"></i>`
-    )
-    .join('')}</div>
-<div class="legend col">${parts
-    .map(
-      (p) =>
-        `<span><i style="background:${p.color}"></i>${esc(p.label)}<b>${fmt(p.value)}</b></span>`
-    )
-    .join('')}</div>`;
-}
-
 // ---- Page chrome --------------------------------------------------------------
 const CSS = `
 :root{--bg:#f3f5f9;--surface:#fff;--ink:#191919;--ink2:#666;--ink3:#8a8f98;--line:#e7e7e7;--line2:#eef0f3;
@@ -545,6 +610,7 @@ button{font:inherit}
 .hdr .acts{display:flex;gap:6px}
 .iconbtn{width:38px;height:38px;border-radius:12px;display:grid;place-items:center;background:rgba(255,255,255,.16);color:#fff;border:0;cursor:pointer}
 .msw{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:14px}
+.msw-gap{width:36px;height:36px}
 .msw a{width:36px;height:36px;border-radius:50%;display:grid;place-items:center;color:inherit}
 .msw a:hover{background:rgba(255,255,255,.15)}
 .msw-label{position:relative;display:flex;align-items:center;gap:8px;font-weight:600;font-size:15px;padding:8px 14px;border-radius:999px;background:rgba(255,255,255,.16);border:0;color:inherit;cursor:pointer}
@@ -557,6 +623,10 @@ button{font:inherit}
 .bnav a.on{color:var(--brand)}
 .fab{justify-self:center;width:58px;height:58px;border-radius:50%;background:var(--brand);color:#fff!important;display:grid!important;place-items:center;box-shadow:0 8px 20px rgba(37,125,224,.4);transform:translateY(-16px);padding:0!important}
 
+.datalinks{display:grid;gap:4px;padding:0 4px}
+.datalinks a,.datalinks button{display:flex;gap:8px;align-items:center;padding:6px 4px;color:var(--ink2);font-size:12.5px;background:none;border:0;cursor:pointer;text-align:left;border-radius:8px}
+.datalinks a:hover,.datalinks button:hover{color:var(--brand)}
+.setup{max-width:560px}.setup ol{padding-left:20px;line-height:1.7}.setup code{background:#f1f3f6;padding:1px 6px;border-radius:6px;font-size:13px}
 .hdr .dl{display:none;align-items:center;gap:6px;background:#fff;border:1px solid var(--line);border-radius:12px;padding:9px 12px;color:var(--ink2);font-weight:500;font-size:13px}
 .hdr .dl:hover{color:var(--brand)}
 @media(min-width:960px){
@@ -797,6 +867,35 @@ button{font:inherit}
 .dangerzone summary{cursor:pointer;font-weight:600;color:var(--crit-t)}
 .dangerzone p{font-size:13px;color:var(--ink2)}
 body.focus .hdr,body.focus .bnav{display:none}
+.term-fixed{display:none}
+form:has(input[name=duration][value=fixed]:checked) .term-fixed{display:block}
+.fhead.spend{background:linear-gradient(150deg,#f7883f,#d4541a)}
+.spendform .dchip.on{background:#e0621c}
+.spendform .pill input:checked+span{border-color:#e0621c;background:#fff1e8;color:#b8460f}
+.spendform .btn{background:#e86a22}.spendform .btn:hover{background:#cf5815}
+.spendform .fsubmit button{background:#e86a22;box-shadow:0 8px 20px rgba(224,98,28,.35)}
+.hero.c12{padding:22px}
+.hero-top{display:flex;flex-wrap:wrap;gap:16px 28px;align-items:flex-end;justify-content:space-between;position:relative;z-index:1}
+.hero .hint{font-size:12.5px;opacity:.8;margin-top:-8px}
+.row3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;flex:1;max-width:560px;min-width:min(100%,290px)}
+.row3 a{background:rgba(255,255,255,.14);border-radius:12px;padding:10px 12px;color:#fff;min-width:0}
+.row3 a:hover{background:rgba(255,255,255,.22)}
+.row3 span{display:flex;align-items:center;gap:5px;font-size:11.5px;opacity:.85}
+.row3 b{display:block;margin-top:3px;font-size:16px;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.after{position:relative;z-index:1;margin-top:16px;padding-top:14px;border-top:1px solid rgba(255,255,255,.22);display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;font-size:13.5px}
+.hacts{position:relative;z-index:1;display:flex;gap:8px;margin-top:14px;flex-wrap:wrap}
+.hacts a{display:inline-flex;align-items:center;gap:6px;background:#fff;color:var(--brand-d);font-weight:650;padding:9px 14px;border-radius:10px;font-size:13.5px}
+.hacts a:hover{background:#eef5fe}
+.part{display:flex;flex-direction:column;gap:5px;margin-top:6px;font-size:12px;color:var(--ink2)}
+.part .meter{width:100%;max-width:220px;height:6px}
+.amtrow{display:flex;align-items:center;gap:10px;margin-top:10px;font-size:12px;line-height:1.35;opacity:.95}
+.achip{flex:none;background:#fff;color:var(--brand-d);border:0;border-radius:999px;padding:6px 12px;font-weight:700;font-size:12.5px;cursor:pointer}
+.billtotal{display:flex;justify-content:space-between;border-top:1px solid var(--line);margin-top:6px;padding-top:12px;font-size:13.5px;color:var(--ink2)}
+.billtotal b{color:var(--ink);font-variant-numeric:tabular-nums}
+.qamt{display:flex;align-items:center;gap:6px;font-size:30px;font-weight:800;border-bottom:2px solid var(--line);padding:2px 0 8px;margin-bottom:14px}
+.qamt:focus-within{border-color:#e0621c}
+.qamt input{border:0;outline:none;font:inherit;width:100%;background:transparent;color:var(--ink);font-variant-numeric:tabular-nums}
+@media(max-width:600px){.row3 b{font-size:14px}.row3 a{padding:9px 10px}.hacts a{flex:1;justify-content:center;padding:9px 8px}.hero .big{font-size:30px}}
 body.focus .content{margin-top:0;padding-top:14px;padding-bottom:30px}
 @media(max-width:959px){body.focus .content{padding:0}body.focus .fcard{border-radius:0;min-height:100vh;box-shadow:none}body.focus .dangerzone{margin:0;border-radius:0;border-top:8px solid var(--bg)}}
 
@@ -830,7 +929,7 @@ var dlg=document.getElementById('payDlg');
 document.addEventListener('click',function(e){
  var b=e.target.closest('[data-pay]');
  if(b&&dlg){e.preventDefault();var d=JSON.parse(b.getAttribute('data-pay')),f=dlg.querySelector('form'),el=f.elements;
-  el.debtId.value=d.id;el.m.value=d.m;el.amount.value=d.amount;el.paidDate.value=d.date;
+  el.debtId.value=d.id;el.m.value=d.m;el.amount.value=d.amount;el.paidDate.value=d.date;var fc=dlg.querySelector('[data-f=full]');fc.textContent='Full '+d.full;fc.onclick=function(){el.amount.value=d.amount;el.amount.focus()};
   dlg.querySelector('[data-f=title]').textContent=d.name;dlg.querySelector('[data-f=sub]').textContent=d.sub;
   dlg.querySelector('[data-chip=due]').setAttribute('data-setdate',d.due);
   syncChips(f);dlg.showModal();setTimeout(function(){el.amount.select()},50);return;}
@@ -841,15 +940,28 @@ document.addEventListener('click',function(e){
 });
 function syncChips(f){var v=f.querySelector('input[type=date]');if(!v)return;f.querySelectorAll('[data-setdate]').forEach(function(x){x.classList.toggle('on',x.getAttribute('data-setdate')===v.value)});}
 document.querySelectorAll('form').forEach(syncChips);
+function endHint(f){var h=f.querySelector('[data-endhint]');if(!h||!f.elements.startMonth)return;var s=f.elements.startMonth.value,n=parseInt(f.elements.months.value,10);
+ if(!s||!(n>0)){h.textContent='';return;}var y=+s.slice(0,4),mo=+s.slice(5)-1+n-1;y+=Math.floor(mo/12);mo=mo%12;
+ h.textContent='Last payment: '+new Date(y,mo,1).toLocaleString('en-US',{month:'long',year:'numeric'})+' ('+n+' payment'+(n>1?'s':'')+')';}
+document.querySelectorAll('form').forEach(endHint);
+document.addEventListener('input',function(e){if(e.target.form)endHint(e.target.form);});
 document.addEventListener('change',function(e){if(e.target.type==='date'&&e.target.form)syncChips(e.target.form);});
+document.addEventListener('click',function(e){var b=e.target.closest('[data-import]');if(!b)return;
+ var inp=document.createElement('input');inp.type='file';inp.accept='.xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+ inp.onchange=function(){var f=inp.files[0];if(!f)return;
+  if(!confirm('Replace ALL budget data with "'+f.name+'"?\\n\\nTip: download the current data first as a backup.'))return;
+  fetch('/import',{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:f}).then(function(r){return r.json()})
+  .then(function(j){location.href='/?'+(j.ok?'msg=':'err=')+encodeURIComponent(j.message)})
+  .catch(function(){alert('Upload failed. Please try again.')});};
+ inp.click();});
 document.addEventListener('submit',function(e){var m=e.target.getAttribute('data-confirm');if(m&&!confirm(m))e.preventDefault();});
 })();`;
 
 const NAV = [
-  { key: 'overview', path: '/', icon: 'grid', label: 'Overview' },
+  { key: 'overview', path: '/', icon: 'grid', label: 'Home' },
+  { key: 'debts', path: '/debts', icon: 'card', label: 'Bills' },
+  { key: 'spending', path: '/spending', icon: 'cart', label: 'Spending' },
   { key: 'income', path: '/income', icon: 'trend', label: 'Income' },
-  { key: 'debts', path: '/debts', icon: 'card', label: 'Debts & bills' },
-  { key: 'history', path: '/history', icon: 'history', label: 'Payments' },
 ];
 
 function toast(q) {
@@ -873,7 +985,8 @@ function payDialog(user) {
 <div class="fhead debt"><div class="grab"></div>
   <div class="bar"><h1 data-f="title">Pay</h1></div>
   <div class="small" style="opacity:.85;margin:2px 0 14px" data-f="sub"></div>
-  <label>Amount paid</label><div class="bigamt">₱<input name="amount" inputmode="decimal" required autocomplete="off"></div>
+  <label>Amount paid now</label><div class="bigamt">₱<input name="amount" inputmode="decimal" required autocomplete="off"></div>
+  <div class="amtrow"><button type="button" class="achip" data-f="full">Full amount</button><span>Paying in parts? Enter what you're paying now. Pay the rest later and it adds up.</span></div>
 </div>
 <div class="dbody debtform">
   <input type="hidden" name="debtId"><input type="hidden" name="m"><input type="hidden" name="ret" value="">
@@ -896,11 +1009,13 @@ function shell({ user, page, m, title, body, q = {}, focus = false }) {
   const tipText = s && s.debts.length
     ? `You've paid <b>${paidCount} of ${s.debts.length}</b> bills for ${esc(shortMonth(m))}.${s.overdueCount ? ` <b style="color:var(--crit-t)">${s.overdueCount} overdue.</b>` : ''}`
     : 'Add your monthly bills to start tracking them.';
-  const monthSw = `<div class="msw"><a href="${cur.path}?m=${addMonths(m, -1)}" aria-label="Previous month">${ico('chevL')}</a>
+  const monthSw = `<div class="msw">${
+    m > START_MONTH ? `<a href="${cur.path}?m=${addMonths(m, -1)}" aria-label="Previous month">${ico('chevL')}</a>` : '<span class="msw-gap"></span>'
+  }
 <button type="button" class="msw-label">${ico('calendar', 16)}<span>${esc(monthLabel(m))}</span>
-<input type="month" value="${m}" tabindex="-1" aria-label="Pick month" onchange="if(this.value)location='${cur.path}?m='+this.value"></button>
+<input type="month" value="${m}" min="${START_MONTH}" tabindex="-1" aria-label="Pick month" onchange="if(this.value)location='${cur.path}?m='+this.value"></button>
 <a href="${cur.path}?m=${addMonths(m, 1)}" aria-label="Next month">${ico('chevR')}</a></div>`;
-  const addHref = `/add?type=${page === 'debts' ? 'debt' : 'income'}&m=${m}&ret=${cur.path}`;
+  const addHref = `/add?type=${page === 'debts' ? 'debt' : page === 'income' ? 'income' : 'spending'}&m=${m}&ret=${cur.path}`;
 
   return doc(
     `${title} · Our Budget`,
@@ -911,7 +1026,7 @@ function shell({ user, page, m, title, body, q = {}, focus = false }) {
   <nav>${NAV.map((n) => `<a href="${n.path}?m=${m}" class="${n.key === page ? 'on' : ''}">${ico(n.icon)}${n.label}</a>`).join('')}</nav>
   <div class="foot">
     <div class="tipbox">${tipText}</div>
-    <a href="/export" class="small" style="display:flex;gap:8px;align-items:center;padding:0 8px;color:var(--ink2)">${ico('download', 16)}Download budget.xlsx</a>
+    <div class="datalinks"><a href="/export">${ico('download', 16)}Download Excel</a><button type="button" data-import>${ico('upload', 16)}Restore from Excel</button></div>
     <div class="me">${avatar('user', SERIES[0], 34)}<span class="nm">${esc(USERS[user].name)}</span>
       <form method="post" action="/logout"><button title="Log out" aria-label="Log out">${ico('logout', 18)}</button></form></div>
   </div>
@@ -919,7 +1034,7 @@ function shell({ user, page, m, title, body, q = {}, focus = false }) {
 <div class="main">
   <header class="hdr">
     <div class="hdr-row"><div><h1>${esc(title)}</h1><div class="sub">Today is ${esc(longDate())}</div></div>
-      <div class="acts"><a class="iconbtn" href="/export" aria-label="Download Excel">${ico('download', 18)}</a>
+      <div class="acts"><a class="iconbtn" href="/export" aria-label="Download Excel">${ico('download', 18)}</a><button type="button" class="iconbtn" data-import aria-label="Restore from Excel">${ico('upload', 18)}</button>
       <form method="post" action="/logout"><button class="iconbtn" aria-label="Log out">${ico('logout', 18)}</button></form></div></div>
     ${focus ? '' : monthSw}
     <a class="dl" href="/export">${ico('download', 16)}Excel</a>
@@ -928,9 +1043,9 @@ function shell({ user, page, m, title, body, q = {}, focus = false }) {
 </div>
 </div>
 <nav class="bnav">
-  ${NAV.slice(0, 2).map((n) => `<a href="${n.path}?m=${m}" class="${n.key === page ? 'on' : ''}">${ico(n.icon, 22)}${n.key === 'debts' ? 'Debts' : n.label}</a>`).join('')}
+  ${NAV.slice(0, 2).map((n) => `<a href="${n.path}?m=${m}" class="${n.key === page ? 'on' : ''}">${ico(n.icon, 22)}${n.label}</a>`).join('')}
   <a class="fab" href="${addHref}" aria-label="Add">${ico('plus', 26)}</a>
-  ${NAV.slice(2).map((n) => `<a href="${n.path}?m=${m}" class="${n.key === page ? 'on' : ''}">${ico(n.icon, 22)}${n.key === 'debts' ? 'Debts' : n.label}</a>`).join('')}
+  ${NAV.slice(2).map((n) => `<a href="${n.path}?m=${m}" class="${n.key === page ? 'on' : ''}">${ico(n.icon, 22)}${n.label}</a>`).join('')}
 </nav>
 ${page === 'overview' || page === 'debts' ? payDialog(user) : ''}`,
     focus ? 'focus' : ''
@@ -945,8 +1060,12 @@ function payData(x, m) {
       id: x.debt.id,
       m,
       name: x.debt.name,
-      sub: `${shortMonth(m)} · ${fmt(x.unpaid)} left to pay · due ${dateLabel(x.dueDate)}`,
+      sub:
+        x.paidNow > EPS
+          ? `${shortMonth(m)} · ${fmt(x.paidNow)} of ${fmt(x.due)} paid · ${fmt(x.unpaid)} left`
+          : `${shortMonth(m)} · ${fmt(x.due)} due ${dateLabel(x.dueDate)}`,
       amount: x.unpaid.toFixed(2),
+      full: fmt(x.unpaid),
       due: x.dueDate,
       date: today.slice(0, 7) === m ? today : x.dueDate,
     })
@@ -987,116 +1106,144 @@ function incomeByType(income) {
   });
 }
 
-function debtRow(x, m, withPay = true) {
+// ---- Pages --------------------------------------------------------------------
+const monthsBetween = (a, b) => {
+  const [y1, m1] = a.split('-').map(Number);
+  const [y2, m2] = b.split('-').map(Number);
+  return (y2 - y1) * 12 + (m2 - m1);
+};
+/** "Payment 3 of 12" for bills with a fixed number of months. */
+function termText(d, m) {
+  if (!d.endMonth || !isMonth(d.startMonth)) return '';
+  return `Payment ${monthsBetween(d.startMonth, m) + 1} of ${monthsBetween(d.startMonth, d.endMonth) + 1}`;
+}
+function durationText(d) {
+  if (!d.endMonth) return `Every month from ${shortMonth(d.startMonth)}`;
+  const n = monthsBetween(d.startMonth, d.endMonth) + 1;
+  return `${n} month${n === 1 ? '' : 's'} · ${shortMonth(d.startMonth)} → ${shortMonth(d.endMonth)}`;
+}
+// Whole pesos without ".00" where space is tight.
+const pesoWhole = new Intl.NumberFormat('en-PH', { style: 'currency', currency: 'PHP', maximumFractionDigits: 0 });
+const fmtS = (n) => (Math.abs(Math.round(n * 100) % 100) === 0 ? pesoWhole.format(Math.round(n)) : fmt(n));
+
+function spendByCat(expenses) {
+  return EXPENSE_CATS.map((c) => {
+    const ec = expenseCat(c.name);
+    return { label: c.name, color: ec.color, value: sum(expenses.filter((e) => expenseCat(e.category).name === c.name)) };
+  });
+}
+
+function billRow(x, m) {
   const cat = debtCat(x.debt.name);
+  const term = termText(x.debt, m);
+  const paid = x.status === 'paid';
   return `<div class="li">${avatar(cat.icon, cat.color)}<div class="bd"><div class="t">${esc(x.debt.name)}</div>
-<div class="s">${statusBadge(x.status)}<span>${esc(whenText(x))} · ${dateLabel(x.dueDate)}</span></div></div>
-<div class="r"><span class="amt">${fmt(x.unpaid > EPS ? x.unpaid : x.due)}</span>${
-    withPay && x.unpaid > EPS ? `<button class="btn sm ghost" data-pay="${payData(x, m)}">Pay</button>` : ''
+<div class="s">${statusBadge(x.status)}<span>${paid ? '' : `${esc(whenText(x))} · `}${dateLabel(x.dueDate)}${term ? ` · ${term}` : ''}</span></div>${
+    !paid && x.paidNow > EPS
+      ? `<div class="part"><span>${fmt(x.paidNow)} of ${fmt(x.due)} paid</span><div class="meter"><i style="width:${((x.paidNow / x.due) * 100).toFixed(1)}%"></i></div></div>`
+      : ''
+  }</div>
+<div class="r"><span class="amt">${fmt(paid ? x.due : x.unpaid)}</span>${!paid && x.paidNow > EPS ? '<span class="small muted">left</span>' : ''}${
+    x.unpaid > EPS ? `<button class="btn sm" data-pay="${payData(x, m)}">Pay</button>` : ''
   }</div></div>`;
 }
 
-// ---- Pages --------------------------------------------------------------------
+function expenseRow(e, m, ret, withDelete = true) {
+  const c = expenseCat(e.category);
+  return `<div class="li">${avatar(c.icon, c.color)}<div class="bd"><div class="t">${esc(e.note || c.name)}</div>
+<div class="s">${esc(c.name)} · ${dateLabel(e.date)}${e.spentBy ? ` · ${esc(e.spentBy)}` : ''}</div></div>
+<div class="r"><span class="amt">−${fmt(e.amount)}</span></div>${
+    withDelete
+      ? `<form method="post" action="/expenses/${esc(e.id)}/delete" data-confirm="Delete “${esc(e.note || c.name)}” (${fmt(e.amount)})?">
+<input type="hidden" name="m" value="${m}"><input type="hidden" name="ret" value="${ret}"><button class="xbtn" aria-label="Delete">${ico('trash', 17)}</button></form>`
+      : ''
+  }</div>`;
+}
+
+function catLegend(parts, total) {
+  return `<div class="legend col">${parts
+    .filter((t) => t.value > 0)
+    .sort((a, b) => b.value - a.value)
+    .map((t) => `<span><i style="background:${t.color}"></i>${esc(t.label)}<b>${fmt(t.value)}</b><em>${Math.round((t.value / total) * 100)}%</em></span>`)
+    .join('')}</div>`;
+}
+
 function pageOverview(db, m, user, q) {
   const s = monthSummary(db, m);
-  const pm = addMonths(m, -1);
-  const p = monthSummary(db, pm);
-  const paidCount = s.debts.filter((x) => x.status === 'paid').length;
-  const paidPct = s.debtsDue > 0 ? s.paid / s.debtsDue : 0;
+  const toPay = s.debts.filter((x) => x.unpaid > EPS);
 
-  const hero = `<div class="hero">
-  <div class="lbl">${ico('wallet', 15)}Left after all debts · ${esc(monthLabel(m))}</div>
-  <div class="big">${fmt(s.leftAfterDebts)}</div>
-  <div class="row2"><div><span>Cash on hand</span><b>${fmt(s.cashOnHand)}</b></div><div><span>Still to pay</span><b>${fmt(s.unpaid)}</b></div></div>
-  <div class="prog small">${paidCount} of ${s.debts.length} bills paid<div class="bar"><i style="width:${(paidPct * 100).toFixed(1)}%"></i></div></div>
+  const hero = `<div class="hero c12">
+  <div class="hero-top">
+    <div><div class="lbl">${ico('wallet', 15)}Money on hand · ${esc(monthLabel(m))}</div>
+      <div class="big">${fmt(s.cashOnHand)}</div>
+      <div class="hint">Income minus the bills you've paid and what you've spent.</div></div>
+    <div class="row3">
+      <a href="/income?m=${m}"><span>${ico('trend', 13)}Income</span><b>${fmtS(s.totalIncome)}</b></a>
+      <a href="/debts?m=${m}"><span>${ico('card', 13)}Bills paid</span><b>${fmtS(s.paid)}</b></a>
+      <a href="/spending?m=${m}"><span>${ico('cart', 13)}Spent</span><b>${fmtS(s.spent)}</b></a>
+    </div>
+  </div>
+  <div class="after">${
+    toPay.length
+      ? `${ico('clock', 15)}<span>${toPay.length} bill${toPay.length === 1 ? '' : 's'} still to pay: <b>${fmt(s.unpaid)}</b></span><span class="sep">·</span><span>After paying them: <b>${fmt(s.leftAfterDebts)}</b></span>`
+      : s.debts.length
+      ? `${ico('checkCircle', 15)}<span>All ${s.debts.length} bills for ${esc(monthLabel(m))} are paid</span>`
+      : `${ico('calendar', 15)}<span>No bills set up for ${esc(monthLabel(m))} yet</span>`
+  }</div>
+  <div class="hacts"><a href="/add?type=income&m=${m}&ret=/">${ico('plus', 16)}Income</a><a href="/add?type=spending&m=${m}&ret=/">${ico('plus', 16)}Spending</a><a href="/add?type=debt&m=${m}&ret=/">${ico('plus', 16)}Bill</a></div>
 </div>`;
 
-  const tile = (label, value, icon, color, foot) =>
-    `<div class="tile"><div class="top"><span class="lbl">${label}</span>${avatar(icon, color, 34)}</div><div class="val">${fmt(value)}</div><div class="foot">${foot}</div></div>`;
-  const tiles = `<div class="tiles">
-  ${tile('Income', s.totalIncome, 'trend', SERIES[2], deltaTag(s.totalIncome, p.totalIncome, true, pm))}
-  ${tile('Debts due', s.debtsDue, 'card', SERIES[0], deltaTag(s.debtsDue, p.debtsDue, false, pm))}
-  ${tile('Paid', s.paid, 'checkCircle', SERIES[5], `<span>${paidCount} of ${s.debts.length} bills settled</span>`)}
-  ${tile('Unpaid', s.unpaid, 'clock', SERIES[1], s.overdueCount ? statusBadge('overdue').replace('Overdue', `${s.overdueCount} overdue`) : `<span>${s.unpaid > EPS ? 'Nothing overdue' : 'All clear'}</span>`)}
-</div>`;
-
-  const byType = incomeByType(s.income);
-  const donutCard = `<div class="panel c4"><div class="panel-h"><h2>Income by type</h2><a class="more" href="/income?m=${m}">Details${ico('chevR', 15)}</a></div>
-${
-  s.totalIncome > 0
-    ? `<div class="split">${donut(byType, compact(s.totalIncome), 'total income')}<div class="legend col">${byType
-        .filter((t) => t.value > 0)
-        .map((t) => `<span><i style="background:${t.color}"></i>${esc(t.label)}<b>${fmt(t.value)}</b><em>${Math.round((t.value / s.totalIncome) * 100)}%</em></span>`)
-        .join('')}</div></div>`
-    : emptyState('trend', 'No income yet', `Nothing recorded for ${monthLabel(m)}.`, `/add?type=income&m=${m}&ret=/`, 'Add income')
-}</div>`;
-
-  const byPayer = PAYERS.map((name, i) => ({
-    label: name,
-    color: SERIES[i],
-    value: sum(db.Payments.filter((pp) => pp.month === m && pp.paidBy === name)),
-  }));
-  const ringCard = `<div class="panel c4"><div class="panel-h"><h2>Bills paid</h2><a class="more" href="/debts?m=${m}">All bills${ico('chevR', 15)}</a></div>
+  const billsCard = `<div class="panel c7"><div class="panel-h"><h2>Bills for ${esc(monthLabel(m))}</h2><a class="more" href="/debts?m=${m}">Manage${ico('chevR', 15)}</a></div>
 ${
   s.debts.length
-    ? `<div class="split">${ring(paidPct, paidPct >= 1 - 1e-9 ? '#0aac23' : SERIES[0], 'of debts paid')}<div class="legend col">
-  <span><i style="background:${paidPct >= 1 - 1e-9 ? '#0aac23' : SERIES[0]}"></i>Paid<b>${fmt(s.paid)}</b></span>
-  <span><i style="background:#cce3fd"></i>Unpaid<b>${fmt(s.unpaid)}</b></span>
-  <span>${ico('alert', 12)}Overdue<b>${s.overdueCount}</b></span></div></div>
-  ${s.paid > 0 ? `<div class="small muted" style="margin-top:16px">Who paid</div>${segBar(byPayer)}` : ''}`
-    : emptyState('card', 'No bills this month', 'Add a monthly debt or bill to track it.', `/add?type=debt&m=${m}&ret=/`, 'Add a bill')
+    ? `<div class="list">${s.debts.map((x) => billRow(x, m)).join('')}</div>
+<div class="billtotal"><span>Total bills this month</span><b>${fmt(s.debtsDue)}</b></div>`
+    : emptyState('card', 'No bills yet', `Add your monthly bills: rent, loans, utilities, subscriptions.`, `/add?type=debt&m=${m}&ret=/`, 'Add a bill')
 }</div>`;
 
-  const upcoming = s.debts.filter((x) => x.unpaid > EPS);
-  const upCard = `<div class="panel c4 o3"><div class="panel-h"><h2>Upcoming &amp; overdue</h2><a class="more" href="/debts?m=${m}">See all${ico('chevR', 15)}</a></div>
+  const byCat = spendByCat(s.expenses);
+  const spendCard = `<div class="panel c5"><div class="panel-h"><h2>Spending</h2><a class="more" href="/spending?m=${m}">All spending${ico('chevR', 15)}</a></div>
 ${
-  upcoming.length
-    ? `<div class="list">${upcoming.slice(0, 5).map((x) => debtRow(x, m)).join('')}</div>${
-        upcoming.length > 5 ? `<div class="small muted" style="margin-top:8px">+${upcoming.length - 5} more</div>` : ''
-      }`
-    : s.debts.length
-    ? `<div class="empty">${avatar('checkCircle', '#0aac23', 48)}<b>All bills paid</b>Everything for ${esc(monthLabel(m))} is settled.</div>`
-    : emptyState('calendar', 'Nothing due', 'No bills fall due this month.', '', '')
+  s.spent > 0
+    ? `<div class="split">${donut(byCat, compact(s.spent), 'spent')}${catLegend(byCat, s.spent)}</div>
+<div class="small muted" style="margin:16px 0 2px">Latest</div><div class="list">${s.expenses.slice(0, 4).map((e) => expenseRow(e, m, '/', false)).join('')}</div>`
+    : emptyState('cart', 'No spending yet', 'Track small things like load, food and transport.', `/add?type=spending&m=${m}&ret=/`, 'Add spending')
 }</div>`;
 
-  const chartCard = `<div class="panel c8 w2"><div class="panel-h"><h2>Income vs debts</h2><span class="small muted">Last 6 months · tap a month</span></div>${columnChart(db, m)}</div>`;
-
-  const goals = db.Debts.filter((d) => d.totalBalance > 0)
+  const terms = db.Debts.filter((d) => d.endMonth && isMonth(d.startMonth) && d.startMonth <= m && d.endMonth >= m)
     .map((d) => {
-      const paid = sum(db.Payments.filter((pp) => pp.debtId === d.id));
-      const left = Math.max(0, d.totalBalance - paid);
-      return { d, paid, left, pct: Math.min(1, paid / d.totalBalance) };
+      const total = monthsBetween(d.startMonth, d.endMonth) + 1;
+      const n = monthsBetween(d.startMonth, m) + 1;
+      return { d, total, n, left: total - n };
     })
-    .sort((a, b) => (a.left <= EPS) - (b.left <= EPS) || b.pct - a.pct);
-  const goalCard = `<div class="panel c4"><div class="panel-h"><h2>Payoff progress</h2>${ico('flag', 18)}</div>
-${
-  goals.length
-    ? goals
-        .slice(0, 5)
-        .map((g) => {
-          const cat = debtCat(g.d.name);
-          const done = g.left <= EPS;
-          const n = done ? 0 : Math.ceil(g.left / g.d.monthly);
-          return `<div class="goal"><div class="top">${avatar(cat.icon, cat.color, 34)}<div class="bd"><div class="t">${esc(g.d.name)}</div>
-<div class="s">${done ? 'Paid off' : `${fmt(g.left)} left · about ${n} more payment${n === 1 ? '' : 's'}`}</div></div>
-<span class="pct">${Math.round(g.pct * 100)}%</span></div>
-<div class="meter${done ? ' done' : ''}" data-tip="${esc(`${g.d.name}\nPaid ${fmt(g.paid)} of ${fmt(g.d.totalBalance)}`)}"><i style="width:${(g.pct * 100).toFixed(1)}%"></i></div></div>`;
+    .sort((a, b) => a.left - b.left);
+  const termCard = terms.length
+    ? `<div class="panel c7"><div class="panel-h"><h2>When your bills end</h2>${ico('flag', 18)}</div>${terms
+        .map((t) => {
+          const cat = debtCat(t.d.name);
+          return `<div class="goal"><div class="top">${avatar(cat.icon, cat.color, 34)}<div class="bd"><div class="t">${esc(t.d.name)}</div>
+<div class="s">Payment ${t.n} of ${t.total} · last payment ${esc(shortMonth(t.d.endMonth))}</div></div>
+<span class="pct">${t.left === 0 ? 'Last one!' : `${t.left} month${t.left === 1 ? '' : 's'} left`}</span></div>
+<div class="meter${t.left === 0 ? ' done' : ''}"><i style="width:${((t.n / t.total) * 100).toFixed(1)}%"></i></div></div>`;
         })
-        .join('')
-    : `<div class="empty">${avatar('target', SERIES[6], 48)}<b>No payoff goals</b>Add a <i>total balance</i> to a loan to track it here.</div>`
+        .join('')}</div>`
+    : '';
+
+  const incomeCard = `<div class="panel c5"><div class="panel-h"><h2>Income this month</h2><a class="more" href="/income?m=${m}">All income${ico('chevR', 15)}</a></div>
+${
+  s.income.length
+    ? `<div class="list">${s.income
+        .slice(0, 5)
+        .map((r) => {
+          const t = incomeType(r.type);
+          return `<div class="li">${avatar(t.icon, t.color)}<div class="bd"><div class="t">${esc(r.source)}</div><div class="s">${esc(t.name)} · ${dateLabel(r.date)}</div></div><div class="r"><span class="amt inc">+${fmt(r.amount)}</span></div></div>`;
+        })
+        .join('')}</div><div class="billtotal"><span>Total income</span><b>${fmt(s.totalIncome)}</b></div>`
+    : emptyState('trend', 'No income yet', 'Add your salary when you receive it. Nothing is deducted until you pay a bill.', `/add?type=income&m=${m}&ret=/`, 'Add income')
 }</div>`;
 
-  const body = `${pastBanner(db)}
-<div class="grid">
-  <div class="c5 o1">${hero}</div>
-  <div class="c7 o2">${tiles}</div>
-  ${chartCard}
-  ${ringCard}
-  ${upCard}
-  ${donutCard}
-  ${goalCard}
-</div>`;
-  return shell({ user, page: 'overview', m, title: 'Overview', body, q });
+  const body = `${pastBanner(db)}<div class="grid">${hero}${billsCard}${spendCard}${termCard}${incomeCard}</div>`;
+  return shell({ user, page: 'overview', m, title: 'Home', body, q });
 }
 
 function pageIncome(db, m, user, q) {
@@ -1105,7 +1252,7 @@ function pageIncome(db, m, user, q) {
   const groups = {};
   for (const r of s.income) (groups[r.date] = groups[r.date] || []).push(r);
   const today = todayStr();
-  const yest = (() => { const d = new Date(); d.setDate(d.getDate() - 1); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; })();
+  const yest = dayStr(-1);
   const dayTitle = (d) => (d === today ? 'Today' : d === yest ? 'Yesterday' : new Date(d + 'T00:00').toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' }));
 
   const listHtml = s.income.length
@@ -1151,7 +1298,7 @@ function pageDebts(db, m, user, q) {
           const cat = debtCat(d.name);
           const pct = x.due > 0 ? Math.min(1, x.paidNow / x.due) : 1;
           return `<div class="dcard ${x.status}"><div class="head">${avatar(cat.icon, cat.color, 44)}<div class="bd"><div class="t">${esc(d.name)}</div>
-<div class="s">${esc(whenText(x))} · ${dateLabel(x.dueDate)}</div></div><div><div class="amt">${fmt(x.due)}</div><div style="text-align:right;margin-top:4px">${statusBadge(x.status)}</div></div></div>
+<div class="s">${esc(whenText(x))} · ${dateLabel(x.dueDate)}${termText(d, m) ? ` · ${termText(d, m)}` : ''}</div></div><div><div class="amt">${fmt(x.due)}</div><div style="text-align:right;margin-top:4px">${statusBadge(x.status)}</div></div></div>
 <div><div class="meter${x.status === 'paid' ? ' done' : ''}"><i style="width:${(pct * 100).toFixed(1)}%"></i></div>
 <div class="nums"><span>Paid <b>${fmt(x.paidNow)}</b></span><span>Left <b>${fmt(x.unpaid)}</b></span></div>
 ${x.balanceLeft != null ? `<div class="nums"><span>Loan balance</span><span><b>${fmt(x.balanceLeft)}</b> of ${fmt(d.totalBalance)}</span></div>` : ''}</div>
@@ -1183,7 +1330,7 @@ ${
           const paid = sum(db.Payments.filter((pp) => pp.debtId === d.id));
           const done = (d.endMonth && d.endMonth < curM) || (d.totalBalance > 0 && paid >= d.totalBalance - EPS);
           return `<div class="li">${avatar(cat.icon, cat.color)}<div class="bd"><div class="t">${esc(d.name)} ${done ? statusBadge('paid').replace('Paid', 'Done') : ''}</div>
-<div class="s">${ico('repeat', 12)}Every ${ordinal(d.dueDay)} · ${esc(shortMonth(d.startMonth))} → ${d.endMonth ? esc(shortMonth(d.endMonth)) : 'ongoing'}${
+<div class="s">${ico('repeat', 12)}Due every ${ordinal(d.dueDay)} · ${esc(durationText(d))}${
             d.totalBalance > 0 ? ` · ${fmt(Math.max(0, d.totalBalance - paid))} of ${fmt(d.totalBalance)} left` : ''
           }${d.notes ? ` · ${esc(d.notes)}` : ''}</div></div>
 <div class="r"><span class="amt">${fmt(d.monthly)}</span><span class="small muted">per month</span></div>
@@ -1197,42 +1344,49 @@ ${
 <span class="chip">${ico('clock', 14)}Unpaid <b>${fmt(s.unpaid)}</b></span>${s.overdueCount ? `<span class="chip" style="border-color:#f8c4c4;color:var(--crit-t)">${ico('alert', 14)}${s.overdueCount} overdue</span>` : ''}</div>
 <div class="sech"><h2>Due in ${esc(monthLabel(m))}</h2><a class="btn sm" href="/add?type=debt&m=${m}&ret=/debts">${ico('plus', 16)}Add bill</a></div>
 ${cards}
-${all.length ? `<div class="sech"><h2>All debts &amp; bills</h2><span class="small muted">${all.length} total</span></div>${allHtml}` : ''}`;
-  return shell({ user, page: 'debts', m, title: 'Debts & bills', body, q });
+${all.length ? `<div class="sech"><h2>All bills</h2><span class="small muted">${all.length} total</span></div>${allHtml}` : ''}`;
+  return shell({ user, page: 'debts', m, title: 'Bills', body, q });
 }
 
-function pageHistory(db, m, user, q) {
-  const pays = db.Payments.filter((p) => p.month === m).sort((a, b) => b.paidDate.localeCompare(a.paidDate) || b.createdAt.localeCompare(a.createdAt));
-  const total = sum(pays);
-  const byPayer = PAYERS.map((name, i) => ({ label: name, color: SERIES[i], value: sum(pays.filter((p) => p.paidBy === name)) }));
-  const groups = {};
-  for (const p of pays) (groups[p.paidDate] = groups[p.paidDate] || []).push(p);
-  const list = pays.length
-    ? Object.entries(groups)
-        .map(
-          ([d, rows]) => `<div class="daygrp">${esc(new Date(d + 'T00:00').toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' }))}</div><div class="list">${rows
-            .map((p) => {
-              const debt = db.Debts.find((x) => x.id === p.debtId);
-              const name = debt ? debt.name : p.debtName;
-              const cat = debtCat(name);
-              return `<div class="li">${avatar(cat.icon, cat.color)}<div class="bd"><div class="t">${esc(name)}</div>
-<div class="s">${ico('user', 12)}${esc(p.paidBy)} · for ${esc(shortMonth(p.month))}</div></div>
-<div class="r"><span class="amt">−${fmt(p.amount)}</span></div>
-<form method="post" action="/payments/${esc(p.id)}/delete" data-confirm="Undo the ${fmt(p.amount)} payment on ${esc(name)}?"><input type="hidden" name="m" value="${m}"><input type="hidden" name="ret" value="/history">
-<button class="xbtn" aria-label="Undo payment" title="Undo">${ico('undo', 17)}</button></form></div>`;
-            })
-            .join('')}</div>`
-        )
-        .join('')
-    : emptyState('history', 'No payments yet', `Payments you record for ${monthLabel(m)} bills show up here.`, `/debts?m=${m}`, 'Go to bills');
+function pageSpending(db, m, user, q) {
+  const s = monthSummary(db, m);
+  const byCat = spendByCat(s.expenses);
+  const today = todayStr();
+  const quick = `<form class="panel c5 quick spendform" method="post" action="/expenses">
+<div class="panel-h"><h2>Add spending</h2></div>
+<input type="hidden" name="m" value="${m}"><input type="hidden" name="ret" value="/spending">
+<div class="qamt">₱<input name="amount" inputmode="decimal" placeholder="0.00" required autocomplete="off" aria-label="Amount"></div>
+<div class="pills">${EXPENSE_CATS.map(
+    (c, i) => `<label class="pill"><input type="radio" name="category" value="${c.name}"${i === 0 ? ' checked' : ''}><span>${ico(c.icon, 14)}${c.name}</span></label>`
+  ).join('')}</div>
+<input class="field" name="note" maxlength="80" placeholder="What for? (optional) e.g. Smart load 100" style="margin-top:12px">
+<div style="margin-top:12px">${dateChips('date', today.slice(0, 7) === m ? today : `${m}-01`, m)}</div>
+<button class="btn" style="width:100%;margin-top:14px;padding:12px">${ico('check', 17)}Add spending</button>
+</form>`;
 
-  const body = `<div class="grid">
-<div class="panel c4"><div class="panel-h"><h2>Paid this month</h2>${avatar('users', SERIES[0], 34)}</div>
-<div class="tile" style="box-shadow:none;padding:0"><div class="val" style="font-size:28px">${fmt(total)}</div><div class="foot">${pays.length} payment${pays.length === 1 ? '' : 's'} for ${esc(monthLabel(m))} bills</div></div>
-${total > 0 ? `<div class="small muted" style="margin-top:18px">Who paid</div>${segBar(byPayer)}` : ''}</div>
-<div class="panel c8"><div class="panel-h"><h2>Payment history</h2></div>${list}</div>
-</div>`;
-  return shell({ user, page: 'history', m, title: 'Payments', body, q });
+  const people = PAYERS.filter((p) => p !== 'Joint')
+    .map((name) => ({ name, value: sum(s.expenses.filter((e) => e.spentBy === name)) }))
+    .filter((p) => p.value > 0);
+  const summary = `<div class="panel c7"><div class="panel-h"><h2>Spent in ${esc(monthLabel(m))}</h2><span class="small muted">${s.expenses.length} item${s.expenses.length === 1 ? '' : 's'}</span></div>
+${
+  s.spent > 0
+    ? `<div class="split">${donut(byCat, compact(s.spent), 'spent')}${catLegend(byCat, s.spent)}</div>
+${people.length ? `<div class="small muted" style="margin:16px 0 6px">By person</div><div class="legend col">${people.map((p) => `<span>${ico('user', 13)}${esc(p.name)}<b>${fmt(p.value)}</b></span>`).join('')}</div>` : ''}`
+    : `<div class="empty">${avatar('cart', SERIES[1], 48)}<b>Nothing spent yet</b>Add small expenses like load, food, fare and groceries as they happen.</div>`
+}</div>`;
+
+  const groups = {};
+  for (const e of s.expenses) (groups[e.date] = groups[e.date] || []).push(e);
+  const yest = dayStr(-1);
+  const dayTitle = (d) => (d === today ? 'Today' : d === yest ? 'Yesterday' : new Date(d + 'T00:00').toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' }));
+  const list = s.expenses.length
+    ? `<div class="panel c12"><div class="panel-h"><h2>All spending</h2><b class="num">−${fmt(s.spent)}</b></div>${Object.entries(groups)
+        .map(([d, rows]) => `<div class="daygrp">${esc(dayTitle(d))} <span class="muted">· ${fmt(sum(rows))}</span></div><div class="list">${rows.map((e) => expenseRow(e, m, '/spending')).join('')}</div>`)
+        .join('')}</div>`
+    : '';
+
+  const body = `<div class="grid">${quick}${summary}${list}</div>`;
+  return shell({ user, page: 'spending', m, title: 'Spending', body, q });
 }
 
 function ordinal(n) {
@@ -1243,57 +1397,78 @@ function ordinal(n) {
 
 function dateChips(name, value, m) {
   const today = todayStr();
-  const d = new Date();
-  d.setDate(d.getDate() - 1);
-  const yest = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const yest = dayStr(-1);
   return `<div class="dchips"><button type="button" class="dchip" data-setdate="${today}">Today</button><button type="button" class="dchip" data-setdate="${yest}">Yesterday</button>${
     m !== today.slice(0, 7) ? `<button type="button" class="dchip" data-setdate="${m}-01">1st of ${esc(shortMonth(m).split(' ')[0])}</button>` : ''
-  }</div><input type="date" name="${name}" required value="${value}">`;
+  }</div><input type="date" class="field" name="${name}" required value="${value}">`;
 }
 
 function pageAdd(type, m, ret, user, q) {
-  const isDebt = type === 'debt';
-  const tabs = `<div class="seg-tabs"><a href="/add?type=income&m=${m}&ret=${ret}" class="${isDebt ? '' : 'on'}">Income</a><a href="/add?type=debt&m=${m}&ret=${ret}" class="${isDebt ? 'on' : ''}">Monthly bill / debt</a></div>`;
-  const head = (title) => `<div class="fhead${isDebt ? ' debt' : ''}"><div class="bar"><a href="${ret}?m=${m}" aria-label="Back">${ico('back', 18)}</a><h1>${title}</h1></div>${tabs}`;
   const today = todayStr();
+  const defDate = today.slice(0, 7) === m ? today : `${m}-01`;
+  const tab = (t, label) => `<a href="/add?type=${t}&m=${m}&ret=${ret}" class="${type === t ? 'on' : ''}">${label}</a>`;
+  const tabs = `<div class="seg-tabs">${tab('spending', 'Spending')}${tab('income', 'Income')}${tab('debt', 'Bill')}</div>`;
+  const cls = { spending: ' spend', income: '', debt: ' debt' }[type];
+  const head = (title) => `<div class="fhead${cls}"><div class="bar"><a href="${ret}?m=${m}" aria-label="Back">${ico('back', 18)}</a><h1>${title}</h1></div>${tabs}`;
+  const hidden = `<input type="hidden" name="m" value="${m}"><input type="hidden" name="ret" value="${ret}">`;
+  const by = (label) => `<div class="frow" style="border:0">${ico('user')}<div class="fx"><span class="fl">${label}</span><b>${esc(USERS[user].name)}</b></div></div>`;
   let form;
-  if (!isDebt) {
+  if (type === 'spending') {
+    form = `<form class="fcard spendform" method="post" action="/expenses">${head('New spending')}
+<label>Amount spent</label><div class="bigamt">₱<input name="amount" inputmode="decimal" placeholder="0.00" required autofocus autocomplete="off"></div></div>
+<div class="fbody">${hidden}
+<div class="frow">${ico('tag')}<div class="fx"><span class="fl">Category</span><div class="pills">${EXPENSE_CATS.map(
+      (c, i) => `<label class="pill"><input type="radio" name="category" value="${c.name}"${i === 0 ? ' checked' : ''}><span>${ico(c.icon, 14)}${c.name}</span></label>`
+    ).join('')}</div></div></div>
+<div class="frow">${ico('note')}<div class="fx"><span class="fl">What for? (optional)</span><input name="note" maxlength="80" placeholder="e.g. Lunch, Smart load 100, Grab to work"></div></div>
+<div class="frow">${ico('calendar')}<div class="fx"><span class="fl">Date</span>${dateChips('date', defDate, m)}</div></div>
+${by('Spent by')}
+<div class="fsubmit"><button aria-label="Save spending">${ico('check', 28)}</button></div></div></form>`;
+  } else if (type === 'income') {
     form = `<form class="fcard" method="post" action="/income">${head('New income')}
 <label>Income amount</label><div class="bigamt">₱<input name="amount" inputmode="decimal" placeholder="0.00" required autofocus autocomplete="off"></div></div>
-<div class="fbody"><input type="hidden" name="m" value="${m}"><input type="hidden" name="ret" value="${ret}">
-<div class="frow">${ico('calendar')}<div class="fx"><span class="fl">Date received</span>${dateChips('date', today.slice(0, 7) === m ? today : `${m}-01`, m)}</div></div>
-<div class="frow">${ico('note')}<div class="fx"><span class="fl">Source</span><input name="source" required maxlength="80" placeholder="e.g. Company payroll, Client project"></div></div>
+<div class="fbody">${hidden}
+<div class="frow">${ico('calendar')}<div class="fx"><span class="fl">Date received</span>${dateChips('date', defDate, m)}</div></div>
+<div class="frow">${ico('note')}<div class="fx"><span class="fl">Source</span><input name="source" required maxlength="80" placeholder="e.g. Salary, Client project"></div></div>
 <div class="frow">${ico('tag')}<div class="fx"><span class="fl">Type</span><div class="pills">${INCOME_TYPE_META.map(
       (t, i) => `<label class="pill"><input type="radio" name="type" value="${t.name}"${i === 0 ? ' checked' : ''}><span>${ico(t.icon, 14)}${t.name}</span></label>`
     ).join('')}</div></div></div>
-<div class="frow" style="border:0">${ico('user')}<div class="fx"><span class="fl">Added by</span><b>${esc(USERS[user].name)}</b></div></div>
+${by('Added by')}
+<div class="fhint" style="text-align:center;margin:4px 0 10px">Nothing is deducted automatically. Bills come off only when you tap Pay.</div>
 <div class="fsubmit"><button aria-label="Save income">${ico('check', 28)}</button></div></div></form>`;
   } else {
-    form = `<form class="fcard debtform" method="post" action="/debts">${head('New monthly bill')}
-<label>Monthly amount</label><div class="bigamt">₱<input name="monthly" inputmode="decimal" placeholder="0.00" required autofocus autocomplete="off"></div></div>
-<div class="fbody"><input type="hidden" name="m" value="${m}"><input type="hidden" name="ret" value="${ret}">${debtFields({}, m)}
+    form = `<form class="fcard debtform" method="post" action="/debts">${head('New bill')}
+<label>Amount per month</label><div class="bigamt">₱<input name="monthly" inputmode="decimal" placeholder="0.00" required autofocus autocomplete="off"></div></div>
+<div class="fbody">${hidden}${debtFields({}, m)}
 <div class="fsubmit"><button aria-label="Save bill">${ico('check', 28)}</button></div></div></form>`;
   }
-  return shell({ user, page: ret === '/' ? 'overview' : ret.slice(1), m, title: isDebt ? 'Add bill' : 'Add income', body: `<div class="formwrap">${form}</div>`, q, focus: true });
+  const titles = { spending: 'Add spending', income: 'Add income', debt: 'Add bill' };
+  return shell({ user, page: ret === '/' ? 'overview' : ret.slice(1), m, title: titles[type], body: `<div class="formwrap">${form}</div>`, q, focus: true });
 }
 
 function debtFields(d, defaultStart) {
-  return `<div class="frow">${ico('note')}<div class="fx"><span class="fl">Name</span><input name="name" required maxlength="80" placeholder="e.g. Car loan, Credit card, Rent, Meralco" value="${esc(d.name)}"></div></div>
-<div class="frow">${ico('calendar')}<div class="fx"><span class="fl">Due day of the month</span><input name="dueDay" type="number" min="1" max="31" required placeholder="15" value="${d.dueDay || ''}"><div class="fhint">Days past the end of a month (e.g. 31) fall on its last day.</div></div></div>
-<div class="frow">${ico('target')}<div class="fx"><span class="fl">Total balance (optional)</span><input name="totalBalance" inputmode="decimal" placeholder="Leave blank for recurring bills" value="${d.totalBalance || ''}"><div class="fhint">For loans: the app tracks what's left and stops when it's paid off.</div></div></div>
-<div class="frow">${ico('repeat')}<div class="fx"><div class="two"><div><span class="fl">Start month</span><input name="startMonth" type="month" required value="${esc(d.startMonth || defaultStart)}"></div>
-<div><span class="fl">End month (optional)</span><input name="endMonth" type="month" value="${esc(d.endMonth)}"></div></div></div></div>
-<div class="frow" style="border:0">${ico('tag')}<div class="fx"><span class="fl">Notes (optional)</span><input name="notes" maxlength="200" placeholder="Account no., bank, reminders…" value="${esc(d.notes)}"></div></div>`;
+  const fixed = !!d.endMonth;
+  const months = fixed ? monthsBetween(d.startMonth, d.endMonth) + 1 : '';
+  return `<div class="frow">${ico('note')}<div class="fx"><span class="fl">Bill name</span><input name="name" required maxlength="80" placeholder="e.g. Rent, Car loan, Meralco, Credit card" value="${esc(d.name)}"></div></div>
+<div class="frow">${ico('calendar')}<div class="fx"><span class="fl">Due every month on day</span><input name="dueDay" type="number" min="1" max="31" required placeholder="15" value="${d.dueDay || ''}"></div></div>
+<div class="frow">${ico('repeat')}<div class="fx"><span class="fl">How long?</span>
+<div class="pills"><label class="pill"><input type="radio" name="duration" value="ongoing"${fixed ? '' : ' checked'}><span>Every month, no end</span></label>
+<label class="pill"><input type="radio" name="duration" value="fixed"${fixed ? ' checked' : ''}><span>For a number of months</span></label></div>
+<div class="two" style="margin-top:12px"><div><span class="fl">Starting</span><input name="startMonth" type="month" required value="${esc(d.startMonth || defaultStart)}"></div>
+<div class="term-fixed"><span class="fl">Number of months</span><input name="months" type="number" min="1" max="600" placeholder="12" value="${months}"></div></div>
+<div class="fhint term-fixed" data-endhint></div></div></div>
+<div class="frow" style="border:0">${ico('tag')}<div class="fx"><span class="fl">Notes (optional)</span><input name="notes" maxlength="200" placeholder="Reminders, where to pay…" value="${esc(d.notes)}"></div></div>
+<input type="hidden" name="totalBalance" value="${d.totalBalance || ''}">`;
 }
 
 function pageEditDebt(d, m, user, q) {
   const form = `<form class="fcard debtform" method="post" action="/debts/${esc(d.id)}">
 <div class="fhead debt"><div class="bar"><a href="/debts?m=${m}" aria-label="Back">${ico('back', 18)}</a><h1>Edit bill</h1></div>
-<div style="height:14px"></div><label>Monthly amount</label><div class="bigamt">₱<input name="monthly" inputmode="decimal" required value="${d.monthly}" autocomplete="off"></div></div>
+<div style="height:14px"></div><label>Amount per month</label><div class="bigamt">₱<input name="monthly" inputmode="decimal" required value="${d.monthly}" autocomplete="off"></div></div>
 <div class="fbody"><input type="hidden" name="m" value="${m}">${debtFields(d, m)}
 <div class="fsubmit"><button aria-label="Save changes">${ico('check', 28)}</button></div></div></form>
 <details class="dangerzone"><summary>Delete this bill</summary>
-<p>To stop a bill but keep its history, set an <b>End month</b> instead. Deleting also removes every payment recorded for it.</p>
+<p>To stop a bill but keep its history, change <b>How long?</b> to a number of months instead. Deleting also removes every payment recorded for it.</p>
 <form method="post" action="/debts/${esc(d.id)}/delete" data-confirm="Delete “${esc(d.name)}” and all its payments? This cannot be undone.">
 <input type="hidden" name="m" value="${m}"><input type="hidden" name="ret" value="/debts"><button class="btn danger">${ico('trash', 16)}Delete bill and its payments</button></form></details>`;
   return shell({ user, page: 'debts', m, title: 'Edit bill', body: `<div class="formwrap">${form}</div>`, q, focus: true });
@@ -1322,9 +1497,26 @@ app.use((req, res, next) => {
   next();
 });
 
-const RETURN_PATHS = ['/', '/income', '/debts', '/history'];
+// If the online deployment is missing its settings, explain what to do instead of failing.
+app.use((req, res, next) => {
+  const missing = [];
+  if (!store) missing.push('<li><b>Database:</b> in your Vercel project open <b>Storage</b> → <b>Create Database</b> → <b>Upstash for Redis</b> (free) and connect it to this project.</li>');
+  if (!Object.keys(USERS).length)
+    missing.push('<li><b>Logins:</b> in <b>Settings → Environment Variables</b> add <code>APP_USERS</code> with a value like <code>yousef:YourPassword:Yousef,wife:HerPassword:Wife</code>.</li>');
+  if (!missing.length) return next();
+  res.status(503).send(
+    doc('Setup needed · Our Budget', `<div class="login"><div class="box setup"><div class="logo">${ico('wallet', 24)}</div><h1>Almost there</h1>
+<p class="muted">This budget app needs a couple of settings in Vercel:</p><ol>${missing.join('')}</ol>
+<p class="muted">Then go to <b>Deployments</b> and <b>Redeploy</b> the latest deployment.</p></div></div>`)
+  );
+});
+
+const RETURN_PATHS = ['/', '/income', '/debts', '/spending'];
 const retOf = (v, fallback = '/') => (RETURN_PATHS.includes(v) ? v : fallback);
-const monthOf = (v) => (isMonth(v) ? v : todayStr().slice(0, 7));
+const monthOf = (v) => {
+  const m = isMonth(v) ? v : todayStr().slice(0, 7);
+  return m < START_MONTH ? START_MONTH : m;
+};
 function back(req, res, key, text, { m, ret } = {}) {
   const b = req.body || {};
   const to = retOf(ret || b.ret);
@@ -1359,7 +1551,7 @@ app.use((req, res, next) => {
   next();
 });
 
-const PAGES = { '/': pageOverview, '/income': pageIncome, '/debts': pageDebts, '/history': pageHistory };
+const PAGES = { '/': pageOverview, '/debts': pageDebts, '/spending': pageSpending, '/income': pageIncome };
 for (const [p, render] of Object.entries(PAGES)) {
   app.get(p, async (req, res) => {
     const db = await loadDb();
@@ -1368,15 +1560,42 @@ for (const [p, render] of Object.entries(PAGES)) {
   });
 }
 
+// Old link from an earlier version.
+app.get('/history', (req, res) => res.redirect(`/debts?m=${monthOf(req.query.m)}`));
+
 app.get('/add', async (req, res) => {
   shell.db = await loadDb();
-  const type = req.query.type === 'debt' ? 'debt' : 'income';
-  res.send(pageAdd(type, monthOf(req.query.m), retOf(req.query.ret, type === 'debt' ? '/debts' : '/income'), req.user, req.query));
+  const type = ['income', 'debt', 'spending'].includes(req.query.type) ? req.query.type : 'spending';
+  const fallback = { income: '/income', debt: '/debts', spending: '/spending' }[type];
+  res.send(pageAdd(type, monthOf(req.query.m), retOf(req.query.ret, fallback), req.user, req.query));
 });
 
 app.get('/export', async (req, res) => {
-  if (!fs.existsSync(DATA_FILE)) await mutate(() => {});
-  res.download(DATA_FILE, 'budget.xlsx');
+  const wb = dbToWorkbook(await loadDb());
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.setHeader('Content-Disposition', `attachment; filename="budget-${todayStr()}.xlsx"`);
+  res.send(Buffer.from(await wb.xlsx.writeBuffer()));
+});
+
+app.post('/import', express.raw({ type: 'application/octet-stream', limit: '4mb' }), async (req, res) => {
+  try {
+    if (!Buffer.isBuffer(req.body) || !req.body.length) throw new UserError('No file received.');
+    const wb = new ExcelJS.Workbook();
+    try {
+      await wb.xlsx.load(req.body);
+    } catch {
+      throw new UserError('That is not a readable .xlsx file.');
+    }
+    const imported = workbookToDb(wb, { strict: true });
+    await mutate((db) => Object.assign(db, imported));
+    res.json({
+      ok: true,
+      message: `Restored ${imported.Income.length} income, ${imported.Debts.length} bills, ${imported.Payments.length} payments and ${imported.Expenses.length} spending entries.`,
+    });
+  } catch (e) {
+    if (!(e instanceof UserError)) console.error(e);
+    res.status(400).json({ ok: false, message: e instanceof UserError ? e.message : 'Could not restore that file.' });
+  }
 });
 
 // Income
@@ -1403,21 +1622,47 @@ app.post('/income/:id/delete', async (req, res) => {
   back(req, res, found ? 'msg' : 'err', found ? 'Income entry deleted.' : 'That income entry no longer exists.');
 });
 
-// Debts
+// Spending
+app.post('/expenses', async (req, res) => {
+  const b = req.body;
+  const amount = parseAmount(b.amount);
+  const fail = (msg) => res.redirect(`/add?type=spending&m=${monthOf(b.m)}&ret=${retOf(b.ret, '/spending')}&err=${encodeURIComponent(msg)}`);
+  if (amount == null) return fail('Please enter an amount greater than zero.');
+  if (!isDate(b.date)) return fail('Please enter a valid date.');
+  const category = expenseCat(b.category).name;
+  await mutate((db) => {
+    db.Expenses.push({ id: newId(), date: b.date, category, note: clean(b.note, 80), amount, spentBy: req.userName, createdAt: nowIso() });
+  });
+  back(req, res, 'msg', `Added ${fmt(amount)} for ${category}.`, { m: b.date.slice(0, 7), ret: retOf(b.ret, '/spending') });
+});
+
+app.post('/expenses/:id/delete', async (req, res) => {
+  const found = await mutate((db) => {
+    const i = db.Expenses.findIndex((r) => r.id === req.params.id);
+    if (i >= 0) db.Expenses.splice(i, 1);
+    return i >= 0;
+  });
+  back(req, res, found ? 'msg' : 'err', found ? 'Spending entry deleted.' : 'That entry no longer exists.');
+});
+
+// Bills
 function readDebtForm(b) {
   const name = clean(b.name, 80);
   const monthly = parseAmount(b.monthly);
   const dueDay = parseInt(b.dueDay, 10);
   const totalBalance = b.totalBalance && String(b.totalBalance).trim() ? parseAmount(b.totalBalance) : 0;
   const startMonth = String(b.startMonth || '');
-  const endMonth = String(b.endMonth || '');
+  let endMonth = '';
   if (!name) return { error: 'Please enter a name for the bill.' };
   if (monthly == null) return { error: 'Please enter a monthly amount greater than zero.' };
   if (!(dueDay >= 1 && dueDay <= 31)) return { error: 'Due day must be between 1 and 31.' };
   if (totalBalance == null) return { error: 'Total balance must be a positive number (or left blank).' };
   if (!isMonth(startMonth)) return { error: 'Please choose a start month.' };
-  if (endMonth && !isMonth(endMonth)) return { error: 'End month is not valid.' };
-  if (endMonth && endMonth < startMonth) return { error: 'End month cannot be before the start month.' };
+  if (b.duration === 'fixed') {
+    const n = parseInt(b.months, 10);
+    if (!(n >= 1 && n <= 600)) return { error: 'Enter how many months this bill lasts (1–600).' };
+    endMonth = addMonths(startMonth, n - 1);
+  }
   return { value: { name, monthly, dueDay, totalBalance, startMonth, endMonth, notes: clean(b.notes, 200) } };
 }
 
@@ -1473,14 +1718,22 @@ app.post('/payments', async (req, res) => {
   if (amount == null) return back(req, res, 'err', 'Please enter a payment amount greater than zero.');
   if (!isDate(b.paidDate)) return back(req, res, 'err', 'Please enter a valid payment date.');
   const paidBy = PAYERS.includes(b.paidBy) ? b.paidBy : req.userName;
-  const name = await mutate((db) => {
+  const r = await mutate((db) => {
     const d = db.Debts.find((x) => x.id === b.debtId);
     if (!d) return null;
     db.Payments.push({ id: newId(), debtId: d.id, debtName: d.name, month: m, amount, paidDate: b.paidDate, paidBy, createdAt: nowIso() });
-    return d.name;
+    const after = debtsForMonth(db, m).find((x) => x.debt.id === d.id);
+    return { name: d.name, left: after ? after.unpaid : 0, over: after ? after.paidNow - after.due : 0 };
   });
-  if (!name) return back(req, res, 'err', 'That bill no longer exists.');
-  back(req, res, 'msg', `Recorded ${fmt(amount)} paid on “${name}”.`, { m });
+  if (!r) return back(req, res, 'err', 'That bill no longer exists.');
+  const mon = monthLabel(m).split(' ')[0];
+  const text =
+    r.left > EPS
+      ? `Paid ${fmt(amount)} on “${r.name}”. ${fmt(r.left)} left for ${mon}.`
+      : r.over > EPS
+      ? `“${r.name}” is fully paid for ${mon} (${fmt(r.over)} more than due).`
+      : `“${r.name}” is fully paid for ${mon}.`;
+  back(req, res, 'msg', text, { m });
 });
 
 app.post('/payments/:id/delete', async (req, res) => {
@@ -1500,16 +1753,17 @@ app.use((err, req, res, _next) => {
   res.status(500).send(doc('Error', `<div class="login"><div class="box"><h1>Something went wrong</h1><p class="muted">${esc(text)}</p><a class="btn" href="/">Back to overview</a></div></div>`));
 });
 
-(async () => {
-  if (!fs.existsSync(DATA_FILE)) {
-    await saveDb({ Income: [], Debts: [], Payments: [] });
-    console.log(`Created ${DATA_FILE}`);
+module.exports = app;
+
+if (require.main === module) {
+  if (store && store.kind === 'excel' && !fs.existsSync(DATA_FILE)) {
+    excelStore.save(emptyDb()).then(() => console.log(`Created ${DATA_FILE}`));
   }
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Budget app running at http://localhost:${PORT}`);
+    console.log(`Budget app running at http://localhost:${PORT}  (storage: ${store ? store.kind : 'NOT CONFIGURED'})`);
     const nets = require('os').networkInterfaces();
     for (const list of Object.values(nets))
       for (const n of list || [])
         if (n.family === 'IPv4' && !n.internal) console.log(`  on your Wi-Fi: http://${n.address}:${PORT}`);
   });
-})();
+}

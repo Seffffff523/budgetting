@@ -1,6 +1,9 @@
 node_modules/
 # Personal financial data and session secret - keep out of git
-budget.xlsx
+budget*.xlsx
 budget.xlsx.tmp
 ~$budget.xlsx
 .session-secret
+.vercel/
+.env
+.env.local
