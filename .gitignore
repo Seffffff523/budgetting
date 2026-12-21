@@ -7,3 +7,4 @@ budget.xlsx.tmp
 .vercel/
 .env
 .env.local
+.passwords.json

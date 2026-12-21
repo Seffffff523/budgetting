@@ -14,7 +14,7 @@ npm install
 npm start
 ```
 
-Open http://localhost:3000. The local logins are `yousef` / `change-me-1` and `wife` / `change-me-2`. To change them, set `APP_USERS` (see below) or edit `LOCAL_USERS` in `server.js`.
+Open http://localhost:3000. The local logins are `owen` / `change-me-1` and `angie` / `change-me-2`. To change them, set `APP_USERS` (see below) or edit `LOCAL_USERS` in `server.js`.
 
 ## Put it online with Vercel
 
@@ -42,7 +42,7 @@ Go to **Settings** → **Environment Variables** and add:
 
 | Name | Value |
 |---|---|
-| `APP_USERS` | `yousef:YourPassword:Yousef,wife:HerPassword:Wife` |
+| `APP_USERS` | `owen:YourPassword:Owen,angie:HerPassword:Angie` |
 
 The format is `username:password:Display name`, with a comma between people. Passwords can't contain `:` or `,`. The display name is what the app shows under "Paid by" and "Added by".
 
@@ -64,6 +64,14 @@ Go to **Deployments** → **⋯** on the latest one → **Redeploy**. Then open 
 2. Online, click **Restore from Excel** and pick that file.
 
 Restoring **replaces** everything online, so download a backup first if you already have data there.
+
+## Passwords
+
+Each person can change their own password from the **Account** page: the person icon at the top on mobile, or your name at the bottom of the sidebar on desktop. Changing it logs that person out on their other devices.
+
+Changed passwords are stored as scrambled hashes, never as readable text. Online they're in the Redis database; on your PC they're in `.passwords.json` next to `budget.xlsx`, which git ignores. They're never included in the Excel download.
+
+**Forgot a password?** Change that person's password in `APP_USERS` (Vercel) or `LOCAL_USERS` (`server.js`), then redeploy or restart. The password you set there works again and replaces the one they chose.
 
 ## Notes
 

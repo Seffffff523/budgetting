@@ -13,7 +13,7 @@
  *
  * Settings (environment variables):
  *   APP_USERS       username:password:Display Name, comma separated
- *                   e.g.  yousef:s3cret:Yousef,wife:an0ther:Wife
+ *                   e.g.  owen:s3cret:Owen,angie:an0ther:Angie
  *   SESSION_SECRET  optional; random string used to sign login cookies
  *   APP_TZ          optional; time zone for "today" (default Asia/Manila)
  *   APP_START_MONTH optional; first month of the budget, YYYY-MM (default 2027-01)
@@ -35,7 +35,7 @@ const REDIS_TOKEN = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_R
 
 // ---- Users --------------------------------------------------------------------
 // Local fallback only. Online, set APP_USERS in Vercel instead (never commit real passwords).
-const LOCAL_USERS = 'yousef:change-me-1:Yousef,wife:change-me-2:Wife';
+const LOCAL_USERS = 'owen:change-me-1:Owen,angie:change-me-2:Angie';
 function parseUsers(spec) {
   const users = {};
   for (const part of String(spec || '').split(',')) {
@@ -189,8 +189,26 @@ function dbToWorkbook(db) {
 // Each store: load() -> { db, version }, save(db, version) -> true, or false if
 // someone else saved in between (the caller then retries on fresh data).
 
+const PW_FILE = path.join(path.dirname(DATA_FILE), '.passwords.json');
 const excelStore = {
   kind: 'excel',
+  // Changed passwords live in their own git-ignored file, never in budget.xlsx.
+  async getAuth(username) {
+    try {
+      return JSON.parse(await fs.promises.readFile(PW_FILE, 'utf8'))[username] || null;
+    } catch {
+      return null;
+    }
+  },
+  async setAuth(username, rec) {
+    let all = {};
+    try {
+      all = JSON.parse(await fs.promises.readFile(PW_FILE, 'utf8'));
+    } catch {}
+    all[username] = rec;
+    await fs.promises.writeFile(PW_FILE + '.tmp', JSON.stringify(all, null, 2));
+    await fs.promises.rename(PW_FILE + '.tmp', PW_FILE);
+  },
   async load() {
     if (!fs.existsSync(DATA_FILE)) return { db: emptyDb(), version: null };
     const wb = new ExcelJS.Workbook();
@@ -215,6 +233,7 @@ const excelStore = {
 
 const KEY_DATA = 'budget:data';
 const KEY_VER = 'budget:version';
+const KEY_AUTH = 'budget:auth';
 // Compare-and-set: only write if nobody saved since we read.
 const CAS_SCRIPT = `
 local v = redis.call('GET', KEYS[2])
@@ -236,6 +255,13 @@ function makeRedisStore() {
       const next = String(Number(version || 0) + 1);
       const ok = await redis.eval(CAS_SCRIPT, [KEY_DATA, KEY_VER], [version || '0', JSON.stringify(db), next]);
       return Number(ok) === 1;
+    },
+    async getAuth(username) {
+      const v = await redis.hget(KEY_AUTH, username);
+      return v ? JSON.parse(v) : null;
+    },
+    async setAuth(username, rec) {
+      await redis.hset(KEY_AUTH, { [username]: JSON.stringify(rec) });
     },
   };
 }
@@ -394,16 +420,48 @@ function parseCookies(header = '') {
   }
   return out;
 }
-function makeSession(user) {
-  const v = `${user}.${Date.now() + SESSION_DAYS * 864e5}`;
+// Passwords: the configured one (APP_USERS / LOCAL_USERS) unless the person changed it
+// in the app. A changed password is stored as an scrypt hash, tagged with a fingerprint
+// of the configured password it replaced; editing the configured password therefore
+// resets it (the admin's way to recover a forgotten password).
+const scrypt = (pw, salt) =>
+  new Promise((ok, fail) => crypto.scrypt(String(pw), salt, 32, (e, k) => (e ? fail(e) : ok(k.toString('base64url')))));
+const baseFp = (salt, configured) => crypto.createHmac('sha256', salt).update(configured).digest('base64url');
+
+async function authState(username) {
+  const u = USERS[username];
+  if (!u) return null;
+  const rec = await store.getAuth(username);
+  const active = rec && rec.base === baseFp(rec.salt, u.password) ? rec : null;
+  // Changes whenever the effective password changes -> older login cookies stop working.
+  const stamp = hmac(`stamp|${username}|${active ? active.hash : 'cfg|' + u.password}`).slice(0, 16);
+  return { u, rec: active, stamp };
+}
+async function checkPassword(username, pw) {
+  const st = await authState(username);
+  if (!st) {
+    await scrypt(pw, 'dummy-salt'); // same work as a real check
+    return null;
+  }
+  const ok = st.rec ? safeEq(await scrypt(pw, st.rec.salt), st.rec.hash) : safeEq(pw, st.u.password);
+  return ok ? st : null;
+}
+async function setPassword(username, pw) {
+  const salt = crypto.randomBytes(16).toString('base64url');
+  await store.setAuth(username, { hash: await scrypt(pw, salt), salt, base: baseFp(salt, USERS[username].password), changedAt: nowIso() });
+  return authState(username);
+}
+function makeSession(user, stamp) {
+  const v = `${user}.${Date.now() + SESSION_DAYS * 864e5}.${stamp}`;
   return `${v}.${hmac(v)}`;
 }
-function readSession(token) {
-  const [user, exp, sig] = String(token || '').split('.');
-  if (!user || !exp || !sig) return null;
-  if (!safeEq(sig, hmac(`${user}.${exp}`))) return null;
+async function readSession(token) {
+  const [user, exp, stamp, sig] = String(token || '').split('.');
+  if (!user || !exp || !stamp || !sig) return null;
+  if (!safeEq(sig, hmac(`${user}.${exp}.${stamp}`))) return null;
   if (Date.now() > Number(exp)) return null;
-  return USERS[user] ? user : null;
+  const st = await authState(user);
+  return st && safeEq(stamp, st.stamp) ? user : null;
 }
 function setCookie(res, value, maxAgeSec) {
   res.setHeader(
@@ -890,6 +948,14 @@ form:has(input[name=duration][value=fixed]:checked) .term-fixed{display:block}
 .part .meter{width:100%;max-width:220px;height:6px}
 .amtrow{display:flex;align-items:center;gap:10px;margin-top:10px;font-size:12px;line-height:1.35;opacity:.95}
 .achip{flex:none;background:#fff;color:var(--brand-d);border:0;border-radius:999px;padding:6px 12px;font-weight:700;font-size:12.5px;cursor:pointer}
+.acct{display:grid;gap:14px}
+.acct .who{display:flex;align-items:center;gap:14px}
+.acct .who .nm{font-weight:700;font-size:17px}
+.acct .stack{display:grid;gap:12px}
+.acct .fl{display:block;font-size:12.5px;color:var(--ink2);margin-bottom:5px}
+.acct .btn{width:100%}
+.side .me .mea{display:flex;align-items:center;gap:10px;flex:1;min-width:0;color:inherit;border-radius:10px}
+.side .me .mea:hover .nm{color:var(--brand)}
 .billtotal{display:flex;justify-content:space-between;border-top:1px solid var(--line);margin-top:6px;padding-top:12px;font-size:13.5px;color:var(--ink2)}
 .billtotal b{color:var(--ink);font-variant-numeric:tabular-nums}
 .qamt{display:flex;align-items:center;gap:6px;font-size:30px;font-weight:800;border-bottom:2px solid var(--line);padding:2px 0 8px;margin-bottom:14px}
@@ -1001,7 +1067,7 @@ function payDialog(user) {
 <script>document.querySelector('#payDlg [name=ret]').value=location.pathname;</script>`;
 }
 
-function shell({ user, page, m, title, body, q = {}, focus = false }) {
+function shell({ user, page, m, title, body, q = {}, focus = false, noMonth = false }) {
   const cur = NAV.find((n) => n.key === page) || NAV[0];
   const db = shell.db;
   const s = db ? monthSummary(db, m) : null;
@@ -1027,16 +1093,15 @@ function shell({ user, page, m, title, body, q = {}, focus = false }) {
   <div class="foot">
     <div class="tipbox">${tipText}</div>
     <div class="datalinks"><a href="/export">${ico('download', 16)}Download Excel</a><button type="button" data-import>${ico('upload', 16)}Restore from Excel</button></div>
-    <div class="me">${avatar('user', SERIES[0], 34)}<span class="nm">${esc(USERS[user].name)}</span>
+    <div class="me"><a class="mea" href="/account?m=${m}" title="Account &amp; password">${avatar('user', SERIES[0], 34)}<span class="nm">${esc(USERS[user].name)}</span></a>
       <form method="post" action="/logout"><button title="Log out" aria-label="Log out">${ico('logout', 18)}</button></form></div>
   </div>
 </aside>
 <div class="main">
   <header class="hdr">
     <div class="hdr-row"><div><h1>${esc(title)}</h1><div class="sub">Today is ${esc(longDate())}</div></div>
-      <div class="acts"><a class="iconbtn" href="/export" aria-label="Download Excel">${ico('download', 18)}</a><button type="button" class="iconbtn" data-import aria-label="Restore from Excel">${ico('upload', 18)}</button>
-      <form method="post" action="/logout"><button class="iconbtn" aria-label="Log out">${ico('logout', 18)}</button></form></div></div>
-    ${focus ? '' : monthSw}
+      <div class="acts"><a class="iconbtn" href="/account?m=${m}" aria-label="Account, password and backups">${ico('user', 19)}</a></div></div>
+    ${focus || noMonth ? '' : monthSw}
     <a class="dl" href="/export">${ico('download', 16)}Excel</a>
   </header>
   <div class="content">${body}</div>
@@ -1400,7 +1465,7 @@ function dateChips(name, value, m) {
   const yest = dayStr(-1);
   return `<div class="dchips"><button type="button" class="dchip" data-setdate="${today}">Today</button><button type="button" class="dchip" data-setdate="${yest}">Yesterday</button>${
     m !== today.slice(0, 7) ? `<button type="button" class="dchip" data-setdate="${m}-01">1st of ${esc(shortMonth(m).split(' ')[0])}</button>` : ''
-  }</div><input type="date" class="field" name="${name}" required value="${value}">`;
+  }</div><input type="date" class="field" name="${name}" required min="${START_MONTH}-01" value="${value}">`;
 }
 
 function pageAdd(type, m, ret, user, q) {
@@ -1474,6 +1539,34 @@ function pageEditDebt(d, m, user, q) {
   return shell({ user, page: 'debts', m, title: 'Edit bill', body: `<div class="formwrap">${form}</div>`, q, focus: true });
 }
 
+function pageAccount(user, m, q) {
+  const u = USERS[user];
+  const pw = (name, label, auto) =>
+    `<div><label class="fl" for="${name}">${label}</label><input class="field" type="password" id="${name}" name="${name}" autocomplete="${auto}" required${
+      name === 'current' ? '' : ' minlength="8"'
+    }></div>`;
+  const body = `<div class="formwrap acct">
+<div class="panel"><div class="who">${avatar('user', SERIES[0], 52)}<div><div class="nm">${esc(u.name)}</div><div class="small muted">Logged in as <b>${esc(user)}</b></div></div></div></div>
+
+<form class="panel" method="post" action="/account/password">
+  <div class="panel-h"><h2>Change password</h2>${ico('shield', 18)}</div>
+  <input type="hidden" name="m" value="${m}">
+  <div class="stack">${pw('current', 'Current password', 'current-password')}${pw('next', 'New password', 'new-password')}${pw('confirm', 'New password again', 'new-password')}</div>
+  <div class="fhint">At least 8 characters. Changing it logs you out on your other phones and browsers.</div>
+  <button class="btn" style="width:100%;margin-top:14px;padding:12px">${ico('check', 17)}Change password</button>
+</form>
+
+<div class="panel"><div class="panel-h"><h2>Your data</h2></div>
+  <div class="stack"><a class="btn ghost" href="/export">${ico('download', 17)}Download Excel backup</a>
+  <button type="button" class="btn light" data-import>${ico('upload', 17)}Restore from Excel</button></div>
+  <div class="fhint">Download a backup once a month. Restoring replaces all current data.</div>
+</div>
+
+<form class="panel" method="post" action="/logout"><button class="btn light" style="width:100%;color:var(--crit-t)">${ico('logout', 17)}Log out</button></form>
+</div>`;
+  return shell({ user, page: 'account', m, title: 'Account', body, q, noMonth: true });
+}
+
 function pageLogin(q) {
   return doc(
     'Log in · Our Budget',
@@ -1502,7 +1595,7 @@ app.use((req, res, next) => {
   const missing = [];
   if (!store) missing.push('<li><b>Database:</b> in your Vercel project open <b>Storage</b> → <b>Create Database</b> → <b>Upstash for Redis</b> (free) and connect it to this project.</li>');
   if (!Object.keys(USERS).length)
-    missing.push('<li><b>Logins:</b> in <b>Settings → Environment Variables</b> add <code>APP_USERS</code> with a value like <code>yousef:YourPassword:Yousef,wife:HerPassword:Wife</code>.</li>');
+    missing.push('<li><b>Logins:</b> in <b>Settings → Environment Variables</b> add <code>APP_USERS</code> with a value like <code>owen:YourPassword:Owen,angie:HerPassword:Angie</code>.</li>');
   if (!missing.length) return next();
   res.status(503).send(
     doc('Setup needed · Our Budget', `<div class="login"><div class="box setup"><div class="logo">${ico('wallet', 24)}</div><h1>Almost there</h1>
@@ -1527,13 +1620,12 @@ app.get('/login', (req, res) => res.send(pageLogin(req.query)));
 
 app.post('/login', async (req, res) => {
   const username = clean(req.body.username, 40).toLowerCase();
-  const u = USERS[username];
-  const ok = safeEq(req.body.password ?? '', u ? u.password : crypto.randomBytes(16).toString('hex')) && !!u;
-  if (!ok) {
+  const st = await checkPassword(username, req.body.password ?? '');
+  if (!st) {
     await new Promise((r) => setTimeout(r, 600));
     return res.redirect('/login?err=' + encodeURIComponent('Wrong username or password.'));
   }
-  setCookie(res, makeSession(username), SESSION_DAYS * 86400);
+  setCookie(res, makeSession(username, st.stamp), SESSION_DAYS * 86400);
   res.redirect('/');
 });
 
@@ -1543,8 +1635,8 @@ app.post('/logout', (req, res) => {
 });
 
 // Everything below requires login
-app.use((req, res, next) => {
-  const user = readSession(parseCookies(req.headers.cookie)[COOKIE]);
+app.use(async (req, res, next) => {
+  const user = await readSession(parseCookies(req.headers.cookie)[COOKIE]);
   if (!user) return req.method === 'GET' ? res.redirect('/login') : res.status(401).send('Please log in again.');
   req.user = user;
   req.userName = USERS[user].name;
@@ -1559,6 +1651,30 @@ for (const [p, render] of Object.entries(PAGES)) {
     res.send(render(db, monthOf(req.query.m), req.user, req.query));
   });
 }
+
+app.get('/account', async (req, res) => {
+  shell.db = await loadDb();
+  res.send(pageAccount(req.user, monthOf(req.query.m), req.query));
+});
+
+app.post('/account/password', async (req, res) => {
+  const b = req.body;
+  const m = monthOf(b.m);
+  const fail = (msg) => res.redirect(`/account?m=${m}&err=${encodeURIComponent(msg)}`);
+  const current = String(b.current ?? '');
+  const next = String(b.next ?? '');
+  if (!(await checkPassword(req.user, current))) {
+    await new Promise((r) => setTimeout(r, 600));
+    return fail('Your current password is not correct.');
+  }
+  if (next.length < 8) return fail('The new password needs at least 8 characters.');
+  if (next.length > 200) return fail('The new password is too long.');
+  if (next !== String(b.confirm ?? '')) return fail('The two new passwords do not match.');
+  if (next === current) return fail('The new password is the same as the current one.');
+  const st = await setPassword(req.user, next);
+  setCookie(res, makeSession(req.user, st.stamp), SESSION_DAYS * 86400); // stay logged in here; other devices are logged out
+  res.redirect(`/account?m=${m}&msg=${encodeURIComponent('Password changed. Other phones and browsers were logged out.')}`);
+});
 
 // Old link from an earlier version.
 app.get('/history', (req, res) => res.redirect(`/debts?m=${monthOf(req.query.m)}`));
@@ -1605,6 +1721,7 @@ app.post('/income', async (req, res) => {
   const source = clean(b.source, 80);
   const fail = (msg) => res.redirect(`/add?type=income&m=${monthOf(b.m)}&ret=${retOf(b.ret, '/income')}&err=${encodeURIComponent(msg)}`);
   if (!isDate(b.date)) return fail('Please enter a valid date.');
+  if (b.date < `${START_MONTH}-01`) return fail(`Your budget starts in ${monthLabel(START_MONTH)}. If this money is for ${monthLabel(START_MONTH).split(' ')[0]}, date it ${monthLabel(START_MONTH).split(' ')[0]} 1.`);
   if (amount == null) return fail('Please enter an amount greater than zero.');
   if (!source) return fail('Please enter where the income came from.');
   await mutate((db) => {
@@ -1629,6 +1746,7 @@ app.post('/expenses', async (req, res) => {
   const fail = (msg) => res.redirect(`/add?type=spending&m=${monthOf(b.m)}&ret=${retOf(b.ret, '/spending')}&err=${encodeURIComponent(msg)}`);
   if (amount == null) return fail('Please enter an amount greater than zero.');
   if (!isDate(b.date)) return fail('Please enter a valid date.');
+  if (b.date < `${START_MONTH}-01`) return fail(`Your budget starts in ${monthLabel(START_MONTH)}. If this money is for ${monthLabel(START_MONTH).split(' ')[0]}, date it ${monthLabel(START_MONTH).split(' ')[0]} 1.`);
   const category = expenseCat(b.category).name;
   await mutate((db) => {
     db.Expenses.push({ id: newId(), date: b.date, category, note: clean(b.note, 80), amount, spentBy: req.userName, createdAt: nowIso() });
